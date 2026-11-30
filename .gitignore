@@ -4,6 +4,7 @@ data/
 .qwen/tmp/
 ssh-gate
 .env
+config.yaml
 # Packaging output
 build/
 dist/
