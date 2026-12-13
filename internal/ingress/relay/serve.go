@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"ssh-gate/internal/lifecycle"
@@ -88,6 +89,14 @@ func (s *server) Drain(ctx context.Context) error {
 	}
 }
 
+func retryAccept(err error) bool {
+	var network net.Error
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNRESET) ||
+		(errors.As(err, &network) && network.Timeout())
+}
+
 func (s *server) accept(live context.Context, admit func(context.Context, upstream.Conn) func(), clients *sync.WaitGroup) error {
 	const initial = 5 * time.Millisecond
 	delay := initial
@@ -99,8 +108,7 @@ func (s *server) accept(live context.Context, admit func(context.Context, upstre
 			}
 			// Retry transient accept failures such as EMFILE. A permanent
 			// failure must reach the supervisor even with active clients.
-			var network net.Error
-			if !errors.As(err, &network) || !network.Temporary() {
+			if !retryAccept(err) {
 				return err
 			}
 			select {

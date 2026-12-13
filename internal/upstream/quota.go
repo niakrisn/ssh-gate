@@ -133,6 +133,6 @@ func (p *path) finishOpen(i int, purpose Purpose, connected bool) {
 	if !connected {
 		p.loads[i]--
 	}
-	p.mu.Unlock()
 	p.opens.Done()
+	p.mu.Unlock()
 }

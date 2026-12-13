@@ -187,7 +187,7 @@ func TestServeFailure(t *testing.T) {
 	}
 	defer ln.Close()
 	fatal := errors.New("listener failed")
-	listener := &failedListener{ln, []error{syscall.EMFILE, fatal}}
+	listener := &failedListener{ln, []error{syscall.EMFILE, &net.OpError{Op: "accept", Err: syscall.ECONNABORTED}, fatal}}
 	s := Serve(t.Context(), listener, func(context.Context, upstream.Conn) { t.Error("unexpected client") })
 	defer s.Close()
 	select {

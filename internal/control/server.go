@@ -72,7 +72,7 @@ const (
 	opTimeout   = 30 * time.Second
 )
 
-var errUnsupported = errors.New("Unix control requires Linux peer credentials")
+var errUnsupported = errors.New("control socket requires Linux peer credentials")
 
 type Server struct {
 	done  chan error

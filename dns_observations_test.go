@@ -124,7 +124,10 @@ func TestManagedDNSObservationsDoNotCarryHintsAcrossAssignments(t *testing.T) {
 	first := o.assignment(client)
 	o.observeAssignment(client, first, query, answer, now)
 	assertObsLookup(t, o, client, dest, now, "first.example", "")
-	if !o.releaseAssignment(client, first) || !o.releaseAssignment(client, first) || o.assignment(client) != 0 {
+	if !o.releaseAssignment(client, first) || o.assignment(client) != 0 {
+		t.Fatal("first release failed to close the address")
+	}
+	if !o.releaseAssignment(client, first) || o.assignment(client) != 0 {
 		t.Fatal("release did not leave the address closed")
 	}
 	assertObsLookup(t, o, client, dest, now, "", reasonDNSObsMissing)

@@ -114,10 +114,13 @@ func Start(ctx context.Context, groups map[string]config.Upstream, factories map
 		p.closeErr = closeSlots(slots)
 		workers.Wait()
 		for _, path := range p.paths {
-			// A beginOpen that saw a live context must finish its Add first.
+			// After cancellation, beginOpen cannot add work past this snapshot.
 			path.mu.Lock()
+			pending := path.pendingClient != 0 || path.pendingService != 0
 			path.mu.Unlock()
-			path.opens.Wait()
+			if pending {
+				path.opens.Wait()
+			}
 		}
 		close(p.drained)
 	}()
