@@ -1,0 +1,192 @@
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -8,6 +8,7 @@
+ 	"os"
+ 	"strconv"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/xen0bit/veepin/dataplane"
+ 	"github.com/xen0bit/veepin/internal/ikev2/eap"
+@@ -314,8 +315,45 @@
+ 	if s.tr == nil {
+ 		return fmt.Errorf("ike: server is closed")
+ 	}
++	stopReaper := make(chan struct{})
++	reaperDone := make(chan struct{})
++	go func() {
++		defer close(reaperDone)
++		ticker := time.NewTicker(time.Second)
++		defer ticker.Stop()
++		for {
++			select {
++			case now := <-ticker.C:
++				s.expireUnfinished(now)
++			case <-stopReaper:
++				return
++			}
++		}
++	}()
+ 	s.tr.serve(s.handlePacket, s.isClosing)
++	close(stopReaper)
++	<-reaperDone
+ 	return nil
++}
++
++// expireUnfinished discards unauthenticated negotiations after a fixed time.
++// Established sessions are not expired solely for inactivity: ESP traffic is
++// handled separately and an idle client need not generate IKE messages.
++func (s *Server) expireUnfinished(now time.Time) {
++	s.mu.RLock()
++	sas := make([]*IKESA, 0, len(s.byRSPI))
++	for _, sa := range s.byRSPI {
++		sas = append(sas, sa)
++	}
++	s.mu.RUnlock()
++	for _, sa := range sas {
++		sa.mu.Lock()
++		if (sa.State == StateInitial || sa.State == StateSAInitDone || sa.State == StateIntermediate) && now.Sub(sa.CreatedAt) >= 2*time.Minute {
++			sa.State = StateClosed
++			s.deleteSA(sa)
++		}
++		sa.mu.Unlock()
++	}
+ }
+ 
+ func (s *Server) isClosing() bool {
+@@ -458,6 +496,21 @@
+ 	if sa.RemoteAddr != nil {
+ 		s.byRemote[sa.RemoteAddr.String()] = sa
+ 	}
++}
++
++// storeInitialSA bounds state created by unauthenticated negotiations.
++// Established rekeys use storeSA so a full table does not break live peers.
++func (s *Server) storeInitialSA(sa *IKESA) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closing || len(s.byRSPI) >= 4096 {
++		return false
++	}
++	s.byRSPI[sa.ResponderSPI] = sa
++	if sa.RemoteAddr != nil {
++		s.byRemote[sa.RemoteAddr.String()] = sa
++	}
++	return true
+ }
+ 
+ func (s *Server) deleteSA(sa *IKESA) {
+--- a/internal/ikev2/ike/sa_init.go
++++ b/internal/ikev2/ike/sa_init.go
+@@ -219,7 +219,10 @@
+ 	natDetected := newSA.NAT.natDetected()
+ 	rspi := newSA.ResponderSPI
+ 
+-	s.storeSA(newSA)
++	if !s.storeInitialSA(newSA) {
++		s.sendUnauthNotify(hdr, remote, on4500, payload.TemporaryFailure)
++		return
++	}
+ 	s.send(resp, remote, on4500)
+ 	s.log.Printf("ikev2: SA_INIT done with %s (rSPI=%#x, encr=%d prf=%d dh=%d, nat=%v)",
+ 		remote, rspi, suite.EncrID, suite.PRFID, suite.DHID, natDetected)
+--- /dev/null
++++ b/internal/ikev2/ike/halfopen_expiry_test.go
+@@ -0,0 +1,97 @@
++package ike
++
++import (
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/internal/ikev2/payload"
++)
++
++func TestUnfinishedHandshakeExpires(t *testing.T) {
++	p500, srv, _ := gateServer(t, []byte("test-psk"), nil)
++	defer srv.Close()
++	it := gateInitiator(t, p500, []byte("test-psk"))
++	it.doSAInit()
++	srv.mu.RLock()
++	var sa *IKESA
++	for _, candidate := range srv.byRSPI {
++		sa = candidate
++		break
++	}
++	srv.mu.RUnlock()
++	if sa == nil {
++		t.Fatal("handshake state was not created")
++	}
++	sa.mu.Lock()
++	sa.CreatedAt = time.Now().Add(-10 * time.Minute)
++	sa.mu.Unlock()
++	deadline := time.Now().Add(4 * time.Second)
++	for time.Now().Before(deadline) {
++		srv.mu.RLock()
++		remaining := len(srv.byRSPI)
++		srv.mu.RUnlock()
++		if remaining == 0 {
++			return
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	t.Fatal("unfinished IKE_SA_INIT was never removed")
++}
++
++func TestUnfinishedHandshakesAreBounded(t *testing.T) {
++	p500, srv, _ := gateServer(t, []byte("test-psk"), nil)
++	defer srv.Close()
++	it := gateInitiator(t, p500, []byte("test-psk"))
++	it.doSAInit()
++	srv.mu.Lock()
++	for i := uint64(1); len(srv.byRSPI) < 4096; i++ {
++		if _, exists := srv.byRSPI[i]; exists {
++			continue
++		}
++		sa := newIKESA()
++		sa.ResponderSPI = i
++		srv.byRSPI[i] = sa
++	}
++	srv.mu.Unlock()
++	it.send(it.saInitReq)
++	msg, err := payload.ParseMessage(it.recv())
++	if err != nil {
++		t.Fatal(err)
++	}
++	notify := msg.Find(payload.TypeNotify)
++	if notify == nil {
++		t.Fatal("server accepted a new handshake after reaching the state limit")
++	}
++	n, err := payload.ParseNotify(notify.Body)
++	if err != nil || n.Type != payload.TemporaryFailure {
++		t.Fatalf("got notify %v, %v; want temporary failure", n.Type, err)
++	}
++	srv.mu.RLock()
++	defer srv.mu.RUnlock()
++	if len(srv.byRSPI) != 4096 {
++		t.Fatalf("handshake state grew to %d", len(srv.byRSPI))
++	}
++}
++
++func TestEstablishedHandshakeIsNotExpiredAsHalfOpen(t *testing.T) {
++	p500, srv, _ := gateServer(t, []byte("test-psk"), nil)
++	defer srv.Close()
++	it := gateInitiator(t, p500, []byte("test-psk"))
++	it.doSAInit()
++	it.doAuth()
++	srv.mu.RLock()
++	sa := srv.byRSPI[it.spiR]
++	srv.mu.RUnlock()
++	if sa == nil {
++		t.Fatal("authenticated SA is missing")
++	}
++	sa.mu.Lock()
++	sa.CreatedAt = time.Now().Add(-10 * time.Minute)
++	sa.mu.Unlock()
++	time.Sleep(1200 * time.Millisecond)
++	srv.mu.RLock()
++	defer srv.mu.RUnlock()
++	if srv.byRSPI[it.spiR] != sa {
++		t.Fatal("authenticated SA was removed as unfinished")
++	}
++}

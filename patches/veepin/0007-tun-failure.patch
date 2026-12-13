@@ -1,0 +1,99 @@
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -10,6 +10,7 @@
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xen0bit/veepin/client"
+@@ -166,6 +167,7 @@
+ 	gateway       net.IP
+ 	gateway6      netip.Addr
+ 	addressEvents *addressNotifier
++	closing       atomic.Bool
+ }
+ 
+ // NewServer builds a server from cfg: it opens the TUN device, creates the
+@@ -391,12 +393,29 @@
+ 
+ // ListenAndServe starts the data path and serves IKE until Close.
+ func (s *Server) ListenAndServe() error {
+-	go s.pump.Run()
+-	return s.ike.ListenAndServe()
++	pumpDone := make(chan struct{})
++	go func() {
++		s.pump.Run()
++		close(pumpDone)
++	}()
++	ikeDone := make(chan error, 1)
++	go func() { ikeDone <- s.ike.ListenAndServe() }()
++	select {
++	case err := <-ikeDone:
++		return err
++	case <-pumpDone:
++		_ = s.ike.Close()
++		<-ikeDone
++		if s.closing.Load() {
++			return nil
++		}
++		return fmt.Errorf("ikev2: TUN packet pump stopped unexpectedly")
++	}
+ }
+ 
+ // Close stops the data path and releases the TUN device and sockets.
+ func (s *Server) Close() error {
++	s.closing.Store(true)
+ 	if s.addressEvents != nil {
+ 		s.addressEvents.stop()
+ 	}
+--- /dev/null
++++ b/ikev2/server_tun_failure_test.go
+@@ -0,0 +1,46 @@
++package ikev2
++
++import (
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/dataplane"
++	"github.com/xen0bit/veepin/internal/ikev2/ike"
++)
++
++type failedTUN struct{}
++
++func (failedTUN) Read([]byte) (int, error)  { return 0, errors.New("TUN read failed") }
++func (failedTUN) Write([]byte) (int, error) { return 0, errors.New("TUN write failed") }
++
++func testUDPPort(t *testing.T) int {
++	t.Helper()
++	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	return c.LocalAddr().(*net.UDPAddr).Port
++}
++
++func TestServerFailsWhenTUNPumpStops(t *testing.T) {
++	responder, err := ike.NewServer(ike.Config{ListenIP: "127.0.0.1", Port500: testUDPPort(t), Port4500: testUDPPort(t), LocalID: ike.FQDNIdentity("vpn.example"), PSK: []byte("test-psk")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer responder.Close()
++	pump := dataplane.NewPump(failedTUN{}, nil, dataplane.SPIDemux, nil)
++	srv := &Server{ike: responder, pump: pump}
++	done := make(chan error, 1)
++	go func() { done <- srv.ListenAndServe() }()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("TUN failure returned success")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("server continued serving after TUN pump failed")
++	}
++}

@@ -1,0 +1,111 @@
+# ssh-gate transparent TCP entry: the same binary as the proxy, this file
+# alone, its own state directory and its own SSH key. Install as
+# /etc/ssh-gate/transparent.yaml; README.md in this directory is the setup.
+# The addresses are the app-01 deployment: IKEv2 on this host's public
+# address 201.24.123.145 with the certificate identity sg.niakrisn.ru, client pool
+# 10.77.0.0/24, exit through app-02.niakrisn.ru as gatekeeper - install this
+# service's client public key on the exit before the first start (README.md).
+# Everything unset keeps its documented default.
+
+proxy:
+  transparent:
+    listen:
+      # The wildcard accepts intercepted flows for any IPv4 destination.
+      # Unmarked connections to the host can also reach this socket; the
+      # input-chain drop that closes that off is installed by the package's
+      # VPN network manager when ssh-gate-transparent starts.
+      - "0.0.0.0:15001"
+    allowed_clients:
+      - "10.77.0.0/24"    # the pool the VPN assigns to clients
+    denied_destinations:
+      - "198.19.0.0/24"   # example: the VPN implementation's own range
+
+dns:
+  tunnel:
+    servers:
+      - 1.1.1.1
+  relay:
+    listen:
+      # Unlike the transparent bind, a concrete VPN address: a wildcard DNS
+      # listener really would answer on every interface.
+      - "10.77.0.1:53"
+    allowed_clients:
+      - "10.77.0.0/24"
+    # This private name is answered locally only to VPN clients. It has no
+    # public A/AAAA record; the public sg.niakrisn.ru name remains unchanged.
+    local_records:
+      - name: "stats.niakrisn.ru"
+        ipv4: "10.77.0.1"
+
+# Embedded IKEv2 responder: this process terminates the VPN itself, so the
+# pool above is handed out here and lease events go straight to the two
+# entry points above - no separate veepin service, no lease socket. The old
+# dns.relay.address_release key of the external-veepin mode no longer
+# exists, and the config parser refuses it. Stopping the process closes the
+# IKE sockets and the TUN at once: clients disconnect immediately while the
+# accepted flows drain. The pool must equal the single allowed_clients
+# prefix of both dns.relay and proxy.transparent.
+vpn:
+  ikev2:
+    listen: "201.24.123.145"    # this host's public address the clients connect to
+    # public_ip: "203.0.113.5"  # only when NAT maps another address for clients
+    id: "sg.niakrisn.ru"        # IKE ID the certificate carries
+    cert_file: /etc/ssh-gate/vpn/server.crt
+    # Not the file on disk: LoadCredential=server.key in
+    # ssh-gate-transparent.service copies /etc/ssh-gate/vpn/server.key into
+    # the credential directory below, so the key file stays root-owned 0600
+    # and this account only ever opens the copy. Create the key with
+    # scripts/ssh-gate-vpn-pki init; the CA signing key never reaches this
+    # service.
+    key_file: /run/credentials/ssh-gate-transparent.service/server.key
+    client_ca_file: /etc/ssh-gate/vpn/client-ca.crt
+    pool: 10.77.0.0/24          # the allowed_clients prefix of both entry points
+    dns: [10.77.0.1]            # pushed to clients: the relay above
+    tun: veepvpn
+    # Reserved policy-routing settings; defaults are shown.
+    mark: 0x1
+    table: 100
+    pref: 100
+
+# Read-only VPN and SSH statistics are served only inside the VPN. The
+# client CA is reused from vpn.ikev2.client_ca_file; an empty admin list
+# keeps per-client and per-connection details unavailable to everyone.
+stats:
+  listen: "10.77.0.1:443"
+  cert_file: /etc/ssh-gate/vpn/web.crt
+  # LoadCredential=web.key in ssh-gate-transparent.service supplies the
+  # separate HTTPS key; it is not the IKE server key.
+  key_file: /run/credentials/ssh-gate-transparent.service/web.key
+  admin_client_ids: []
+
+routing:
+  direct:
+    rules: []
+
+ssh:
+  servers:
+    # The exit every VPN client leaves through. The service generates its
+    # own client key under the state directory; install its public key on
+    # app-02 for the gatekeeper account before the first start (README.md).
+    - id: exit-a
+      host: app-02.niakrisn.ru
+      port: 22
+      user: gatekeeper
+      transports: 2
+      limits:
+        max_client_tunnels: 2048
+
+health:
+  # The packaged service keeps 9090; this process stays clear of it.
+  # /readyz checks listeners and the policy rule, not VPN or end-to-end traffic.
+  listen: 127.0.0.1:9091
+
+logging:
+  level: info
+  access: true
+
+storage:
+  # Matches StateDirectory= in ssh-gate-transparent.service, so this process
+  # generates and uses its own client key; the proxy's key stays in its own
+  # directory and is never shared.
+  directory: /var/lib/ssh-gate-transparent

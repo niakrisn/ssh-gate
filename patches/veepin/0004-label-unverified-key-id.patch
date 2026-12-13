@@ -1,0 +1,37 @@
+--- a/internal/ikev2/ike/peers.go
++++ b/internal/ikev2/ike/peers.go
+@@ -100,9 +100,13 @@
+ // address; anything else falls back to a hex dump so no identity is blank.
+ func peerIDString(id payload.IDPayload) string {
+ 	switch id.Type {
+-	case payload.IDFQDN, payload.IDRFC822, payload.IDKeyID:
++	case payload.IDFQDN, payload.IDRFC822:
+ 		if len(id.Data) > 0 {
+ 			return string(id.Data)
++		}
++	case payload.IDKeyID:
++		if len(id.Data) > 0 {
++			return fmt.Sprintf("unverified key-id:%x", id.Data)
+ 		}
+ 	case payload.IDIPv4Addr, payload.IDIPv6Addr:
+ 		if ip := net.IP(id.Data); len(ip) > 0 {
+--- /dev/null
++++ b/internal/ikev2/ike/keyid_display_test.go
+@@ -0,0 +1,17 @@
++package ike
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/xen0bit/veepin/internal/ikev2/payload"
++)
++
++func TestUnverifiedKeyIDIsNotDisplayedAsVerifiedName(t *testing.T) {
++	name := "alice.vpn.ssh-gate"
++	verified := peerIDString(payload.IDPayload{Type: payload.IDFQDN, Data: []byte(name)})
++	claimed := peerIDString(payload.IDPayload{Type: payload.IDKeyID, Data: []byte(name)})
++	if claimed == verified || !strings.Contains(claimed, "unverified") {
++		t.Fatalf("unverified key ID is indistinguishable from verified identity: %q", claimed)
++	}
++}

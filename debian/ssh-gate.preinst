@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+
+# Fail before unpack. An upgrade from the two-service layout needs a
+# separate installation and an operator-approved switch.
+case "$1" in
+	install|upgrade)
+		if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt '1.0.0~rc1'; then
+			echo "ssh-gate: in-place upgrade from $2 is unsupported. Install 1.0 separately." >&2
+			exit 1
+		fi
+		for path in /var/lib/private/ssh-gate /var/lib/ssh-gate /run/ssh-gate; do
+			if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+				continue
+			fi
+			if [ "$path" = /var/lib/private/ssh-gate ] || [ -L "$path" ] ||
+				[ ! -d "$path" ] || [ "$(stat -c '%U:%G:%a' "$path")" != ssh-gate:ssh-gate:700 ]; then
+				echo "ssh-gate: refusing to reuse existing state at $path" >&2
+				exit 1
+			fi
+			# After purge, dpkg knows no previous version. Never adopt data
+			# just because the retained account still owns it.
+			if [ "$path" = /var/lib/ssh-gate ] && [ "$1" = install ] && [ -z "${2:-}" ]; then
+				nonempty=$(find "$path" -mindepth 1 -printf x -quit)
+				if [ -n "$nonempty" ]; then
+					echo "ssh-gate: fresh installation requires an empty $path" >&2
+					exit 1
+				fi
+			fi
+		done
+		;;
+esac
+
+#DEBHELPER#

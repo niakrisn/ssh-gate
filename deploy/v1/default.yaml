@@ -1,0 +1,14 @@
+# Local diagnostics only. Extend access.rules before using other destinations.
+ingresses:
+  local: {type: socks5, listen: "127.0.0.1:1080"}
+resolvers:
+  system: {type: system}
+upstreams:
+  direct: {transport: direct, resolver: system}
+access:
+  rules:
+    - match: {destination: 127.0.0.0/8}
+      action: allow
+  default: deny
+routing:
+  default: direct

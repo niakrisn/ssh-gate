@@ -102,8 +102,10 @@ configs:
               # server's own connect() gives up, so a small budget here starves
               # unrelated connections behind them.
               max_pending_opens: 256
-              # Carries every tunnel DNS query and the HTTPS health check.
-              max_pending_service_opens: 32
+              # Carries every tunnel DNS query and the HTTPS health check. The
+              # DNS relay holds up to 128 queries in flight and each one is a
+              # channel, so this matches max_pending_opens with room to spare.
+              max_pending_service_opens: 256
 
       balancing:
         hash_key: client_ip_destination

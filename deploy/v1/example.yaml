@@ -1,0 +1,35 @@
+# ssh-gate 1.0, local proxies only. Check with ssh-gate -t --config example.yaml.
+# To add the managed VPN, prepare vpn.yaml as described in INSTALL.md first.
+# include: [vpn.yaml]
+storage:
+  directory: /var/lib/ssh-gate
+control:
+  socket: /run/ssh-gate/control.sock
+
+ingresses:
+  workstation:
+    type: socks5
+    listen: "127.0.0.1:1080"
+  browser:
+    type: http
+    listen: "127.0.0.1:3128"
+
+resolvers:
+  local:
+    type: system
+upstreams:
+  direct:
+    transport: direct
+    resolver: local
+
+# Match the ingress as well as the destination. An added VPN does not
+# inherit access to services on the gateway's loopback interface.
+access:
+  rules:
+    - match: {ingress: workstation, destination: 127.0.0.0/8}
+      action: allow
+    - match: {ingress: browser, destination: 127.0.0.0/8}
+      action: allow
+  default: deny
+routing:
+  default: direct

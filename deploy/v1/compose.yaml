@@ -1,0 +1,19 @@
+# Build the local image from the repository root with:
+# docker build -t ssh-gate:local-rc .
+# Use host networking on Linux so both proxies stay on host loopback.
+services:
+  ssh-gate:
+    image: ssh-gate:local-rc
+    pull_policy: never
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./example.yaml:/etc/ssh-gate/config.yaml:ro
+      - state:/var/lib/ssh-gate
+    tmpfs:
+      - /run/ssh-gate:uid=10001,gid=10001,mode=0700
+      - /tmp:mode=1777
+volumes:
+  state:

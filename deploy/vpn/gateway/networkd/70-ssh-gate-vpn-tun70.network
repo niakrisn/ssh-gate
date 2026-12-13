@@ -1,0 +1,15 @@
+# Applies to tun70 only, by exact name. systemd-networkd uses the first matching
+# .network file, so check before installing that no earlier file (for example a
+# wildcard "Name=*") matches tun70: "networkctl status tun70" prints the file in
+# use. This host's underlay and every other interface keep their own files.
+#
+# Install as /etc/systemd/network/70-ssh-gate-vpn-tun70.network.
+[Match]
+Name=tun70
+
+[Network]
+# The link has no carrier before the SSH channel is attached. The address has to
+# be set anyway, so that a running interface can be told apart from one that is
+# only carrying a connection.
+ConfigureWithoutCarrier=yes
+Address=10.230.70.1/30

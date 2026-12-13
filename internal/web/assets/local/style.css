@@ -1,0 +1,409 @@
+:root {
+  --bg: #f7f7f8;
+  --panel: #ffffff;
+  --border: #e6e6e8;
+  --fg: #1a1a1e;
+  --dim: #64646e;
+  --accent: #2f6df6;
+  --ok: #1a9e4b;
+  --warn: #c77e0a;
+  --err: #bd3232;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+header, .statusline, main {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* ---------- header ---------- */
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-top: 32px;
+  padding-bottom: 20px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.brand p {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#proto {
+  padding: 8px 30px 8px 12px;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--dim);
+  background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238a8a93' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 12px center;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+#proto:hover { border-color: var(--dim); }
+
+#proto:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(47, 109, 246, 0.14);
+}
+
+.search {
+  position: relative;
+  flex: 1 1 260px;
+  max-width: 320px;
+}
+
+.search svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--dim);
+  pointer-events: none;
+}
+
+#q {
+  width: 100%;
+  padding: 8px 12px 8px 34px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+#q::placeholder { color: var(--dim); }
+
+#q:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(47, 109, 246, 0.14);
+}
+
+#q::-webkit-search-cancel-button { cursor: pointer; }
+
+/* ---------- status line ---------- */
+
+/* Three zones: state (endpoint, transports, uptime, active) on top, per-server
+   quota meters, then one line per SSH transport. Rows wrap instead of
+   overflowing, so the layout survives narrow windows. */
+.statusline {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  color: var(--dim);
+  margin-bottom: 12px;
+}
+
+.status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* The author display rule above would otherwise override the UA [hidden] rule. */
+.status-row[hidden] { display: none; }
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dim);
+  flex: none;
+}
+
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+
+#ssh-info { font-variant-numeric: tabular-nums; }
+
+/* Одна сетка на весь блок детализации: метки, полосы и значения выравниваются
+   по общим колонкам, поэтому полосы одинаковой длины и у разных квот, и у
+   разных серверов. Отступает на ширину точки, как и строка состояния. */
+.server-detail {
+  display: grid;
+  grid-template-columns: 108px minmax(48px, 1fr) max-content;
+  align-items: center;
+  gap: 1px 10px;
+  padding-left: 16px;
+  max-width: 760px;
+}
+
+/* Строки не должны иметь собственной сетки или отступа — иначе колонки
+   поедут и длина полосы начнёт зависеть от соседней строки. */
+.server, .quota { display: contents; }
+
+.server-id, .slots { grid-column: 1 / -1; }
+
+.server-detail[hidden] { display: none; }
+
+.server-detail { font-variant-numeric: tabular-nums; }
+
+.server-id {
+  margin: 10px 0 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.quota-name { cursor: help; }
+
+.bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.bar > i { display: block; height: 100%; background: var(--ok); }
+.bar > i.warn { background: var(--warn); }
+.bar > i.err { background: var(--err); }
+
+.quota-num { color: var(--fg); white-space: nowrap; }
+.bad { color: var(--err); }
+.slots { margin: 4px 0 6px; }
+#groups { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-left: 16px; }
+.statusline { overflow-wrap: anywhere; }
+#active-summary { margin-left: auto; }
+
+/* Узкое окно: значение не влезает рядом с полосой, поэтому уходит под неё.
+   Строки снова становятся отдельными сетками — при двух колонках с той же
+   шириной метки полосы всё равно остаются одинаковой длины. */
+@media (max-width: 620px) {
+  .server-detail, .server { display: block; }
+  .quota {
+    display: grid;
+    grid-template-columns: 108px 1fr;
+    align-items: center;
+    gap: 1px 10px;
+  }
+  .server-id { margin: 12px 0 2px; }
+  .quota-num { grid-column: 2; white-space: normal; }
+}
+
+/* ---------- tabs ---------- */
+
+.tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: #ececee;
+  border-radius: 9px;
+}
+
+.tab {
+  padding: 6px 14px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  /* A button's intrinsic width comes from its longest word, so the full
+     label ("Архивные (N)") would otherwise wrap and stretch the pill. */
+  white-space: nowrap;
+  color: var(--dim);
+  background: none;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+
+.tab:hover { color: var(--fg); }
+
+.tab.active {
+  color: var(--fg);
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+#active-count,
+#history-count {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+/* ---------- table ---------- */
+
+main { padding-bottom: 48px; }
+
+.table-wrap {
+  overflow-x: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+th, td {
+  padding: 8px 12px;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dim);
+}
+
+tbody tr:last-child td { border-bottom: none; }
+
+tbody tr:hover { background: #f6f6f8; }
+
+td.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--dim);
+}
+
+td.dest {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.dest-name {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+td.num, th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+td.num {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+td:last-child {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+
+/* ---------- status ---------- */
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dim);
+  flex: none;
+}
+
+.status.active::before { background: var(--ok); }
+.status.dialing::before { background: var(--warn); }
+.status.closed { color: var(--dim); }
+.status.error { color: var(--err); }
+
+/* ---------- empty / pager ---------- */
+
+.empty {
+  padding: 56px 0;
+  text-align: center;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.pager button {
+  width: 28px;
+  height: 28px;
+  font: inherit;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.pager button:hover:not(:disabled) {
+  color: var(--fg);
+  border-color: var(--dim);
+}
+
+.pager button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+#page-info { font-variant-numeric: tabular-nums; }
+
+/* ---------- narrow screens ---------- */
+
+@media (max-width: 720px) {
+  header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .filters { flex-wrap: wrap; }
+  header, .statusline, main { padding-inline: 14px; }
+  .tab { padding-inline: 8px; }
+  .search { flex: 1 1 200px; max-width: none; }
+}

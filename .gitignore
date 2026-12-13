@@ -2,8 +2,9 @@ data/
 .e2e-data/
 .DS_Store
 .qwen/tmp/
-ssh-gate
+/ssh-gate
 .env
+/config.yaml
 # Packaging output
 build/
 dist/

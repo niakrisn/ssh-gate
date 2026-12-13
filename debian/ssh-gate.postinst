@@ -1,20 +1,31 @@
 #!/bin/sh
 set -e
 
+if [ "$1" = configure ]; then
+	if ! getent group ssh-gate >/dev/null; then
+		groupadd --system ssh-gate
+	fi
+	if ! getent passwd ssh-gate >/dev/null; then
+		useradd --system --gid ssh-gate --no-create-home --home-dir /nonexistent \
+			--shell /usr/sbin/nologin ssh-gate
+	fi
+	if [ "$(id -u ssh-gate)" -eq 0 ] || [ "$(id -g ssh-gate)" -eq 0 ] ||
+		[ "$(id -gn ssh-gate)" != ssh-gate ]; then
+		echo "ssh-gate: expected an unprivileged ssh-gate user and group" >&2
+		exit 1
+	fi
+
+	# Never follow the previous DynamicUser symlink or change ownership of
+	# existing state. systemd must see the final owner before its first start.
+	for path in /var/lib/ssh-gate /run/ssh-gate; do
+		if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+			install -d -o ssh-gate -g ssh-gate -m 0700 "$path"
+		elif [ -L "$path" ] || [ ! -d "$path" ] ||
+			[ "$(stat -c '%U:%G:%a' "$path")" != ssh-gate:ssh-gate:700 ]; then
+			echo "ssh-gate: refusing to change existing state at $path" >&2
+			exit 1
+		fi
+	done
+fi
+
 #DEBHELPER#
-
-if [ "$1" != configure ]; then
-	exit 0
-fi
-
-if [ -s /etc/default/ssh-gate ]; then
-	echo "ssh-gate: the old /etc/default/ssh-gate environment file is no longer read."
-	echo "ssh-gate: migrate its values to /etc/ssh-gate/config.yaml; see /usr/share/doc/ssh-gate/README.md and config.example.yaml."
-fi
-
-if ! grep -Eq '^[[:space:]]*servers:[[:space:]]*\[' /etc/ssh-gate/config.yaml 2>/dev/null && \
-	! grep -Eq '^[[:space:]]*- id:' /etc/ssh-gate/config.yaml 2>/dev/null; then
-	echo "ssh-gate: add entries under ssh.servers in /etc/ssh-gate/config.yaml, then restart the service."
-fi
-
-exit 0

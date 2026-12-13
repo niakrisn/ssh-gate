@@ -21,11 +21,12 @@ var processStartedAt = time.Now()
 
 // HealthServer provides /healthz, /readyz, the Web UI and /api/status.
 type HealthServer struct {
-	dialer  dialer
-	ln      net.Listener
-	srv     http.Server
-	started atomic.Bool
-	ready   atomic.Bool
+	dialer          dialer
+	ln              net.Listener
+	srv             http.Server
+	started         atomic.Bool
+	ready           atomic.Bool
+	policyRuleReady func() bool
 
 	tracker *ConnTracker
 	// dnsStatus reports the tunnel resolvers; nil while the proxies are off.
@@ -166,7 +167,7 @@ func (h *HealthServer) healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HealthServer) readyHandler(w http.ResponseWriter, r *http.Request) {
-	if h.ready.Load() {
+	if h.ready.Load() && (h.policyRuleReady == nil || h.policyRuleReady()) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 		return
@@ -176,6 +177,9 @@ func (h *HealthServer) readyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HealthServer) SetReady(ready bool) { h.ready.Store(ready) }
+
+// SetPolicyRuleReady sets the rule readiness source before Start.
+func (h *HealthServer) SetPolicyRuleReady(f func() bool) { h.policyRuleReady = f }
 
 // SetDNSStatus sets the source of the dns field of /api/status. Call it
 // before Start.

@@ -1,0 +1,104 @@
+--- a/dataplane/tun_linux.go
++++ b/dataplane/tun_linux.go
+@@ -21,6 +21,7 @@
+ 	cIFF_TUN         = 0x0001
+ 	cIFF_TAP         = 0x0002
+ 	cIFF_NO_PI       = 0x1000
++	cIFF_TUN_EXCL    = 0x8000
+ 	cIFF_VNET_HDR    = 0x4000
+ 	cTUNSETIFF       = 0x400454ca
+ 	cTUNSETOFFLOAD   = 0x400454d0
+@@ -115,7 +116,12 @@
+ // OpenTUN opens /dev/net/tun and configures a TUN interface. If name is empty
+ // the kernel picks one (tunN). Requires CAP_NET_ADMIN (run as root, or grant
+ // the binary the capability with: sudo setcap cap_net_admin+ep ./ikev2d).
+-func OpenTUN(name string) (*TUN, error) {
++func OpenTUN(name string) (*TUN, error) { return openTUN(name, false, 0) }
++
++// OpenTUNExclusive creates a non-persistent TUN and refuses an existing name.
++func OpenTUNExclusive(name string, index int) (*TUN, error) { return openTUN(name, true, index) }
++
++func openTUN(name string, exclusive bool, index int) (*TUN, error) {
+ 	// A raw syscall.Open fd is never handed to the netpoller; newTUN below makes
+ 	// it non-blocking. O_CLOEXEC keeps it out of the children the server shells
+ 	// out to (internal/hostnet runs ip and iptables), where an inherited copy
+@@ -125,15 +131,22 @@
+ 		return nil, fmt.Errorf("dataplane: open /dev/net/tun: %w (need CAP_NET_ADMIN)", err)
+ 	}
+ 
++	if exclusive {
++        if index <= 0 || uint64(index) > 0x7fffffff { _ = syscall.Close(fd); return nil, fmt.Errorf("dataplane: invalid TUN interface index %d",index) }
++        idx := uint32(index)
++        _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETIFINDEX), uintptr(unsafe.Pointer(&idx)))
++        if errno != 0 { _ = syscall.Close(fd); return nil, fmt.Errorf("dataplane: TUNSETIFINDEX: %w",errno) }
++    }
+ 	var req ifReq
+ 	copy(req.Name[:], name)
+ 	req.Flags = cIFF_TUN | cIFF_NO_PI
++	if exclusive { req.Flags |= cIFF_TUN_EXCL }
+ 
+ 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+ 		uintptr(cTUNSETIFF), uintptr(unsafe.Pointer(&req)))
+ 	if errno != 0 {
+ 		_ = syscall.Close(fd)
+-		return nil, fmt.Errorf("dataplane: TUNSETIFF: %v (need CAP_NET_ADMIN)", errno)
++		return nil, fmt.Errorf("dataplane: TUNSETIFF: %w", errno)
+ 	}
+ 
+ 	// The kernel writes back the assigned name.
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -91,6 +91,8 @@
+ 
+ 	// TUNName is the desired TUN interface name; empty lets the kernel pick.
+ 	TUNName string
++	// TUN, when provided, transfers to the server only after successful construction.
++	TUN *dataplane.TUN
+ 
+ 	// EAPUsers is a path to a username:password file. When set, clients may
+ 	// authenticate with EAP-MSCHAPv2 instead of the PSK; the server still
+@@ -244,16 +246,21 @@
+ 
+ 	// GSO: the kernel may hand the pump TCP super-frames to segment and batch
+ 	// (doc/scaling-the-data-path.md); falls back to a plain TUN transparently.
+-	tun, err := dataplane.OpenTUNGSO(cfg.TUNName)
+-	if err != nil {
+-		return nil, fmt.Errorf("ikev2: open TUN: %w", err)
+-	}
++	tun := cfg.TUN
++	if tun != nil && cfg.TUNName != "" && tun.Name() != cfg.TUNName {
++		return nil, fmt.Errorf("ikev2: supplied TUN name does not match configuration")
++	}
++	if tun == nil {
++		tun, err = dataplane.OpenTUNGSO(cfg.TUNName)
++		if err != nil { return nil, fmt.Errorf("ikev2: open TUN: %w", err) }
++	}
++	closeOnError := func() { if cfg.TUN == nil { _ = tun.Close() } }
+ 
+ 	var events *addressNotifier
+ 	if cfg.AddressLifecycle != nil {
+ 		prefix, perr := netip.ParsePrefix(poolCIDR)
+ 		if perr != nil {
+-			tun.Close()
++			closeOnError()
+ 			return nil, perr
+ 		}
+ 		// The pool reset runs here, before ike.NewServer binds the IKE
+@@ -261,7 +268,7 @@
+ 		// has not yet cleared; a refused reset closes the TUN and aborts.
+ 		ev, aerr := newAddressNotifier(cfg.AddressLifecycle, prefix)
+ 		if aerr != nil {
+-			tun.Close()
++			closeOnError()
+ 			return nil, aerr
+ 		}
+ 		events = ev
+@@ -334,7 +341,7 @@
+ 		if events != nil {
+ 			events.stop()
+ 		}
+-		tun.Close()
++		closeOnError()
+ 		return nil, fmt.Errorf("ikev2: %w", err)
+ 	}
+ 

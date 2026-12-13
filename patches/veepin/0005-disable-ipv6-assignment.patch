@@ -1,0 +1,20 @@
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -83,6 +83,8 @@
+ 	// Pool6 is the internal IPv6 address pool (default fd00:10:10::/64). When set,
+ 	// clients are assigned an IPv6 address as well (dual-stack) via config mode.
+ 	Pool6 string
++	// DisableIPv6 omits IPv6 assignments when the embedding host has no IPv6 datapath.
++	DisableIPv6 bool
+ 	// DNS servers pushed to clients via config mode.
+ 	DNS []net.IP
+ 
+@@ -305,7 +307,7 @@
+ 			// lease is legal, breaks libreswan, and leaks an address per
+ 			// IPv4-only client. See ike.AddressRequest. A v6 exhaustion stays
+ 			// non-fatal — the client still gets a working IPv4-only tunnel.
+-			if want.IP6 {
++			if want.IP6 && !cfg.DisableIPv6 {
+ 				if ip6, a6err := pool6.Allocate(); a6err == nil {
+ 					a.IP6 = net.IP(ip6.AsSlice())
+ 					a.Prefix6 = pool6.Bits()

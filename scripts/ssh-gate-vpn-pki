@@ -1,0 +1,825 @@
+#!/usr/bin/env bash
+# ssh-gate-vpn-pki — PKI for the ssh-gate IKEv2 VPN on sg.niakrisn.ru.
+#
+# Commands:
+#   ssh-gate-vpn-pki [--root DIR] init
+#   ssh-gate-vpn-pki [--root DIR] web-cert
+#   ssh-gate-vpn-pki [--root DIR] issue <client-id>
+#   ssh-gate-vpn-pki [--root DIR] list
+#   ssh-gate-vpn-pki [--root DIR] export <client-id>
+#
+# --root defaults to /etc/ssh-gate and must be an absolute path other than the
+# filesystem root, without "." or ".." components; every file the tool reads or
+# writes lives under it, so tests and staging areas run the full flow against a
+# temporary root.
+#
+# Layout under the root:
+#   pki/ca.key, pki/ca.crt           the certificate authority
+#   vpn/server.key, vpn/server.crt   the IKE identity, SAN sg.niakrisn.ru
+#   vpn/web.key, vpn/web.crt         the separate HTTPS identity, SAN stats.niakrisn.ru
+#   vpn/client-ca.crt                the CA certificate for the VPN service
+#   clients/<id>/client.{key,crt}    issued clients
+#   exports/<id>.p12, <id>.mobileconfig
+#       with the default root the exports go to
+#       /var/lib/ssh-gate-vpn-pki/exports; with any other root they go to
+#       <root>/exports, so --root keeps the whole flow self-contained.
+#
+# Properties:
+#   * Runs as root; set SSH_GATE_VPN_PKI_ALLOW_NONROOT=1 for tests and staging.
+#   * Private keys are unencrypted (explicit operator decision) with mode
+#     0600; the CA, client and export directories are mode 0700, the public
+#     certificate directory vpn/ is mode 0711 so the DynamicUser service can
+#     reach the certificates it loads directly. The tool
+#     never prints private key material and never puts it in the arguments of a
+#     child process, which are world-readable through ps and /proc; the profile
+#     writer is handed file paths and reads them itself.
+#   * init refuses to run when any PKI file already exists and changes nothing
+#     in that case; issue refuses duplicate ids and removes its directory on
+#     any failure; export writes nothing unless the client exists and its
+#     certificate is valid and verifies against the CA.
+#   * A client id must match [A-Za-z0-9][A-Za-z0-9._-]{0,61}[A-Za-z0-9] with
+#     no ".." and no "--", which keeps path traversal and XML metacharacters
+#     out of file names, certificate subjects and profiles. Two lengths bind
+#     it: 63 characters, one DNS label (the id is the first label of
+#     <id>.vpn.ssh-gate), and, strictly tighter in practice, the 64-character
+#     X.509 commonName openssl encodes - the certificate name is the id plus
+#     the 13-character suffix .vpn.ssh-gate, so ids longer than 51 characters
+#     are refused at validation instead of failing inside openssl mid-issue.
+#   * Every export encrypts its PKCS#12 with a fresh random 256-bit passphrase
+#     and the matching .mobileconfig declares that same value in its Password
+#     field, so nobody has to type a passphrase that is not stored anywhere
+#     (explicit operator decision of 2026-12-09, after the 0.8.0-4 profile that
+#     declared an empty Password still prompted on the target device; whether
+#     this value removes the prompt is confirmed on that device, not here). One
+#     profile installs on iOS and macOS. The consequence
+#     is stated plainly: the profile carries the identity and its passphrase, so
+#     the file alone is enough to use the client certificate and its theft is as
+#     serious as the theft of an unencrypted key. The passphrase exists only in a
+#     0600 file inside the 0700 scratch directory, is never printed and is never
+#     handed to a child process as a value — only the path travels in arguments.
+#   * CRL and revocation are out of scope for this release; losing a client
+#     key means rotating the CA and re-issuing every certificate.
+#
+# Requires: openssl 1.1.1+ on PATH, python3 (to write profiles).
+set -euo pipefail
+
+DEFAULT_ROOT="/etc/ssh-gate"
+SERVER_ID="sg.niakrisn.ru"
+WEB_SERVER_ID="stats.niakrisn.ru"
+ORGANIZATION="NiakrisnN"
+COUNTRY="RU"
+STATE="Moscow"
+LOCALITY="Moscow"
+ORGANIZATIONAL_UNIT="IT"
+CA_COMMON_NAME="DC VPN CA"
+CA_EMAIL="admin@niakrisn.ru"
+VPN_DNS="vpn.ssh-gate"
+VPN_DNS_SERVER="10.77.0.1"
+CA_DAYS=3650
+LEAF_DAYS=825
+KEYBITS=3072
+
+root="$DEFAULT_ROOT"
+
+die() {
+    printf 'ssh-gate-vpn-pki: error: %s\n' "$1" >&2
+    exit 1
+}
+
+# usage prints the help text only. Explicit --help/-h print it on stdout and
+# exit 0; argument mistakes print it on stderr and exit nonzero.
+usage() {
+    cat <<'EOF'
+usage: ssh-gate-vpn-pki [--root DIR] init
+       ssh-gate-vpn-pki [--root DIR] web-cert
+       ssh-gate-vpn-pki [--root DIR] issue <client-id>
+       ssh-gate-vpn-pki [--root DIR] list
+       ssh-gate-vpn-pki [--root DIR] export <client-id>
+
+  init                 create the CA, IKE identity and HTTPS identity
+                       (refuses if any PKI file exists)
+  web-cert             reissue stats.niakrisn.ru HTTPS certificate with
+                       the existing CA and web.key; leave IKE and clients alone
+  issue <client-id>    issue one client certificate, key and PKCS#12
+  list                 ids and validity periods of issued certificates
+  export <client-id>   (re)create the PKCS#12 and the .mobileconfig profile
+
+--root DIR  state directory, default /etc/ssh-gate, absolute path required
+EOF
+}
+usage_error() {
+    usage >&2
+    exit 1
+}
+
+# --- arguments ---
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
+if [ "${1:-}" = "--root" ]; then
+    [ $# -ge 2 ] || die "--root requires a directory argument"
+    root="$2"
+    shift 2
+fi
+root_raw="$root"
+case "$root" in
+    /*) ;;
+    *) die "root must be an absolute path, got '$root'" ;;
+esac
+# Normalize before judging the value: "//" and "///" strip to an empty root,
+# which would silently address /pki, /vpn and /clients at the filesystem root.
+while [ "${root%/}" != "$root" ]; do root="${root%/}"; done
+case "$root" in
+    ""|/) die "root must be a dedicated directory, not the filesystem root (got '$root_raw')" ;;
+    # "." and ".." components make the argument denote a directory other than
+    # the one its text names: /./ is the filesystem root, /x/.. walks out of
+    # the state tree. Refuse the spelling instead of trying to resolve it.
+    */./*|*/../*|*/.|*/..) die "root must not contain '.' or '..' path components, got '$root_raw'" ;;
+esac
+
+command="${1:-}"
+case "$command" in
+    -h|--help) usage; exit 0 ;;
+esac
+client_id=""
+case "$command" in
+    init|list|web-cert)
+        [ $# -eq 1 ] || usage_error
+        ;;
+    issue|export)
+        [ $# -eq 2 ] || usage_error
+        client_id="$2"
+        ;;
+esac
+
+ca_key="$root/pki/ca.key"
+ca_crt="$root/pki/ca.crt"
+server_key="$root/vpn/server.key"
+server_crt="$root/vpn/server.crt"
+web_key="$root/vpn/web.key"
+web_crt="$root/vpn/web.crt"
+client_ca="$root/vpn/client-ca.crt"
+clients_dir="$root/clients"
+client_dir="$clients_dir/$client_id"
+if [ "$root" = "$DEFAULT_ROOT" ]; then
+    exports_dir="/var/lib/ssh-gate-vpn-pki/exports"
+else
+    exports_dir="$root/exports"
+fi
+
+# The escape hatch is an explicit opt-in: only the exact value 1 unlocks it,
+# so a stray or truthy environment value cannot silently weaken the check.
+[ "$(id -u)" = "0" ] || [ "${SSH_GATE_VPN_PKI_ALLOW_NONROOT:-}" = "1" ] \
+    || die "must be run as root (or set SSH_GATE_VPN_PKI_ALLOW_NONROOT=1)"
+
+# --- helpers ---
+
+# Scratch openssl configs and CSRs. No private key material passes through
+# here, but the directory stays owner-only anyway. Created on demand so
+# read-only commands (list) leave no traces.
+tmp=""
+make_tmp() {
+    [ -n "$tmp" ] && return 0
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/ssh-gate-vpn-pki.XXXXXX")
+    chmod 700 "$tmp"
+}
+issue_pending=0
+publish_restore=0
+cleanup() {
+    # never let the handler's status leak into the script's exit status
+    if [ "$publish_restore" = 1 ]; then
+        if [ "$publish_old_p12" = 1 ]; then
+            cp -p "$tmp/previous.p12" "$publish_target/$publish_id.p12" || true
+        else
+            rm -f "$publish_target/$publish_id.p12"
+        fi
+        if [ "$publish_old_profile" = 1 ]; then
+            cp -p "$tmp/previous.mobileconfig" "$publish_target/$publish_id.mobileconfig" || true
+        else
+            rm -f "$publish_target/$publish_id.mobileconfig"
+        fi
+    fi
+    if [ "$issue_pending" = 1 ]; then
+        rm -rf -- "${client_dir:?}"
+    fi
+    if [ -n "$tmp" ]; then
+        rm -rf "$tmp"
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 1' INT TERM
+
+# fail_client <id> <message> — drop a half-created client directory and exit.
+fail_client() {
+    # callers pass a validated id; the guard keeps rm -rf from ever seeing
+    # an empty segment
+    if [ -n "$1" ]; then
+        rm -rf -- "${clients_dir:?}/$1"
+    fi
+    die "$2"
+}
+
+# validate_client_id — one id is one device name: path safe (no slash, no
+# dot pairs), XML safe (no markup metacharacters) and usable verbatim inside
+# a DNS label.
+validate_client_id() {
+    local id="$1"
+    [ -n "$id" ] || die "client id must not be empty"
+    case "$id" in
+        *[!A-Za-z0-9._-]*) die "invalid client id: '$id' contains disallowed characters" ;;
+    esac
+    case "$id" in
+        .*|*.|-*|*-) die "invalid client id: '$id' must start and end with a letter or a digit" ;;
+    esac
+    case "$id" in
+        *..*) die "invalid client id: '$id' contains a dot pair" ;;
+    esac
+    case "$id" in
+        *--*) die "invalid client id: '$id' contains a hyphen pair" ;;
+    esac
+    [ "${#id}" -ge 2 ] || die "invalid client id: '$id' is too short"
+    [ "${#id}" -le 63 ] || die "invalid client id: '$id' is longer than 63 characters (one DNS label)"
+    # The certificate name is <id>.$VPN_DNS and openssl encodes a
+    # commonName of at most 64 characters (refused with "string too long:
+    # maxsize=64"; reproduced on openssl 3.5.10 and 4.1.1). Refuse here with
+    # the reason instead of failing inside openssl after the client directory
+    # and key already exist.
+    [ $(( ${#id} + ${#VPN_DNS} + 1 )) -le 64 ] \
+        || die "invalid client id: '$id' leaves no room for the '<id>.$VPN_DNS' certificate name (64-character common name)"
+}
+
+# require_ca
+require_ca() {
+    if [ ! -s "$ca_key" ] || [ ! -s "$ca_crt" ]; then
+        die "the CA does not exist under $root, run init first"
+    fi
+}
+
+# gen_key <path> — unencrypted RSA key (explicit operator decision), 0600.
+# Returns 1 on failure so callers can roll their own state back.
+gen_key() {
+    (umask 077; openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:$KEYBITS" -out "$1" 2>/dev/null) \
+        || return 1
+    chmod 600 "$1"
+}
+
+# sign_cert <csr> <ca_crt> <ca_key> <days> <ext file> <out> — CA-signed leaf.
+# The serial counter lives in the scratch directory (seeded randomly per run,
+# which is collision-safe at this scale), so nothing is written next to the
+# CA and the flags stay portable across openssl 1.1.1 through 4.x.
+sign_cert() {
+    local csr="$1" cacrt="$2" cakey="$3" days="$4" ext="$5" out="$6"
+    openssl x509 -req -in "$csr" -CA "$cacrt" -CAkey "$cakey" \
+        -days "$days" -sha256 \
+        -CAserial "$tmp/serial.srl" -CAcreateserial \
+        -extfile "$ext" -extensions v3_end \
+        -out "$out.tmp" 2>/dev/null || return 1
+    mv -f -- "$out.tmp" "$out" || return 1
+    chmod 644 "$out"
+}
+
+# leaf_ext <eku> — v3_end section for a leaf certificate signed by the CA.
+leaf_ext() {
+    cat <<EOF
+[v3_end]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = $1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+}
+
+# make_pass <id> — generate the passphrase that encrypts the export of <id> and
+# print the path of the file holding it. The value is 32 bytes from the OpenSSL
+# CSPRNG encoded as base64 (256 bits of entropy) and is written straight into
+# $tmp, which is mode 0700 and removed by the exit handler; the file itself is
+# 0600. openssl reads a file: password as its first line, so the value stays on
+# one line. Callers pass this path to -passout file: and to the profile writer,
+# never the value: arguments are world-readable through ps and
+# /proc/<pid>/cmdline, and stdout of the command ends up in operator logs.
+make_pass() {
+    local f="$tmp/$1.pass"
+    if ! (umask 077; openssl rand -base64 32 > "$f" 2>/dev/null); then
+        return 1
+    fi
+    chmod 600 "$f"
+    printf '%s' "$f"
+}
+
+# make_p12 <out> <id> <key> <crt> <ca_crt> <passfile> — PKCS#12 including the CA
+# certificate, encrypted with the passphrase stored in <passfile>. Built next to
+# the target and moved only when verified: the result must open with that
+# passphrase and must refuse an empty one, so an artifact that silently stayed
+# unencrypted never reaches the exports directory.
+make_p12() {
+    local out="$1" id="$2" key="$3" crt="$4" cacrt="$5" passfile="$6"
+    if [ ! -s "$passfile" ]; then
+        die "the passphrase file for $id is missing or empty, refusing to export"
+    fi
+    if ! (umask 077; openssl pkcs12 -export -inkey "$key" -in "$crt" -certfile "$cacrt" \
+        -name "$id" -out "$out.new" -passout "file:$passfile" 2>/dev/null); then
+        rm -f "$out.new"
+        die "failed to create the PKCS#12 for $id"
+    fi
+    chmod 600 "$out.new"
+    if ! openssl pkcs12 -in "$out.new" -passin "file:$passfile" -noout >/dev/null 2>&1; then
+        rm -f "$out.new"
+        die "the created PKCS#12 for $id does not open with its own passphrase"
+    fi
+    if openssl pkcs12 -in "$out.new" -passin pass: -noout >/dev/null 2>&1; then
+        rm -f "$out.new"
+        die "the created PKCS#12 for $id opened with an empty passphrase"
+    fi
+    mv -f "$out.new" "$out"
+}
+
+# mobileconfig <out> <id> <passfile> — IKEv2 profile for iOS and macOS: the
+# client identity is the encrypted PKCS#12 payload together with the passphrase
+# that opens it, the server is trusted through the embedded CA certificate, the
+# remote identifier is $SERVER_ID. UUIDs derive from the client id, so
+# re-running export yields a profile with the same identifiers (its encrypted
+# content and passphrase are fresh each run).
+# The client id is charset-validated before reaching this function; XML
+# escaping here is defence in depth.
+#
+# Python gets the certificate, PKCS#12 and passphrase file paths, never their
+# contents: the process arguments are world-readable through ps and
+# /proc/<pid>/cmdline, so base64 blobs or the passphrase on the command line
+# would expose the client key to every local user for the lifetime of the
+# process. The profile is written from python, which reads the files itself
+# under the invoking uid.
+mobileconfig() {
+    local out="$1" id="$2" passfile="$3"
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to write profiles"
+    [ -s "$ca_crt" ] || die "the CA certificate $ca_crt is missing"
+    [ -s "$exports_dir/$id.p12" ] || die "the PKCS#12 $exports_dir/$id.p12 is missing"
+    [ -s "$passfile" ] || die "the passphrase file for $id is missing or empty"
+    if ! SSH_GATE_VPN_PKI_STATS_DOMAIN="$WEB_SERVER_ID" python3 - "$out.new" "$id" "$ORGANIZATION" "$SERVER_ID" "$VPN_DNS" \
+        "$VPN_DNS_SERVER" "$ca_crt" "$exports_dir/$id.p12" "$passfile" <<'PY'
+import base64
+import os
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+
+out, client, org, server, vpn_dns, dns_server, ca_path, p12_path, pass_path = sys.argv[1:10]
+stats_domain = os.environ.get("SSH_GATE_VPN_PKI_STATS_DOMAIN")
+if not stats_domain:
+    raise SystemExit("stats DNS domain is required")
+
+# The payload of a com.apple.security payload is the base64 of the file
+# bytes. Encoding here (rather than passing the blob through the command
+# line) keeps the encoded private material out of the process arguments.
+def encode(path):
+    with open(path, "rb") as fh:
+        return base64.b64encode(fh.read()).decode("ascii")
+
+# The passphrase is read from its file for the same reason: argv is public. The
+# profile has to carry exactly the value that encrypts the PKCS#12 above, so a
+# missing or empty file is a hard error rather than an import prompt later.
+def read_passphrase(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        value = fh.readline().rstrip("\r\n")
+    if not value:
+        sys.stderr.write("the passphrase file %s holds no value\n" % path)
+        raise SystemExit(1)
+    return value
+
+ca_blob = encode(ca_path)
+p12_blob = encode(p12_path)
+p12_pass = read_passphrase(pass_path)
+
+ns = uuid.uuid5(uuid.NAMESPACE_URL, "https://ssh-gate.niakrisn.ru/" + client)
+prof = str(uuid.uuid5(ns, "profile"))
+u_root = str(uuid.uuid5(ns, "root-ca"))
+u_p12 = str(uuid.uuid5(ns, "client-p12"))
+u_vpn = str(uuid.uuid5(ns, "vpn"))
+u_dns = str(uuid.uuid5(ns, "dns"))
+cn = "{}.{}".format(client, vpn_dns)
+name = "Work"
+
+def text(parent, key, value):
+    ET.SubElement(parent, "key").text = key
+    ET.SubElement(parent, "string").text = str(value)
+
+def blob(parent, key, value):
+    ET.SubElement(parent, "key").text = key
+    ET.SubElement(parent, "data").text = value
+
+def boolean(parent, key, value):
+    ET.SubElement(parent, "key").text = key
+    ET.SubElement(parent, "true" if value else "false")
+
+def integer(parent, key, value):
+    ET.SubElement(parent, "key").text = key
+    ET.SubElement(parent, "integer").text = str(value)
+
+def strings(parent, key, values):
+    ET.SubElement(parent, "key").text = key
+    arr = ET.SubElement(parent, "array")
+    for v in values:
+        ET.SubElement(arr, "string").text = str(v)
+
+def payload(ptype, uuid_, display, body):
+    p = ET.Element("dict")
+    text(p, "PayloadDescription", display)
+    text(p, "PayloadDisplayName", display)
+    text(p, "PayloadIdentifier", "ru.niakrisn.ssh-gate.{}.{}".format(client, ptype))
+    text(p, "PayloadType", ptype)
+    text(p, "PayloadUUID", uuid_)
+    integer(p, "PayloadVersion", 1)
+    body(p)
+    return p
+
+def root_ca_body(p):
+    blob(p, "PayloadContent", ca_blob)
+    boolean(p, "PayloadIsRootCA", True)
+
+def p12_body(p):
+    blob(p, "PayloadContent", p12_blob)
+    # Apple's schema takes PayloadCertificateFileName as the display name of the
+    # certificate file; without it the installed identity is labelled from the
+    # payload alone, so the profile names it after the exported artifact.
+    text(p, "PayloadCertificateFileName", "{}.p12".format(client))
+    # Apple's schema makes Password an optional string of the
+    # com.apple.security.pkcs12 payload and documents that the installer asks
+    # for the passphrase when the profile does not carry it. Apple does not
+    # document that an empty string suppresses that prompt, and on the target
+    # device it did not: the profile of 0.8.0-4, which declared Password="", was
+    # still rejected with a password prompt. The generator therefore declares a
+    # generated non-empty value - the exact value that encrypts the bytes above -
+    # so the user is not asked to type a secret nobody can read out. The
+    # tradeoff, per the operator decision of 2026-12-09: the profile now holds
+    # the identity and its passphrase together, so a leaked profile is exactly as
+    # damaging as a leaked key and carries no extra protection. Whether the
+    # device installs this profile without prompting is confirmed on the target
+    # device, not here.
+    text(p, "Password", p12_pass)
+
+def vpn_body(p):
+    # Apple's documented IKEv2 profile schema for certificate authentication
+    # (com.apple.vpn.managed with a top-level IKEv2 dictionary), installable
+    # on iOS and macOS without any app extension. SA parameters are left at
+    # the defaults so the responder negotiates them.
+    boolean(p, "PayloadEnabled", True)
+    text(p, "VPNType", "IKEv2")
+    # Leave reconnect policy under the user's control. A profile-wide Connect
+    # rule causes iOS to bring the tunnel back after the user disconnects it.
+    integer(p, "OnDemandEnabled", 0)
+    ET.SubElement(p, "key").text = "IKEv2"
+    ike = ET.SubElement(p, "dict")
+    text(ike, "AuthenticationMethod", "Certificate")
+    text(ike, "LocalIdentifier", cn)
+    # Apple's com.apple.vpn.managed IKEv2 schema names the server RemoteAddress
+    # ("The IP address or host name of the VPN server.") and the remote identity
+    # RemoteIdentifier, and defines no ServerAddress or ServerIdentifier key. A
+    # profile that declares only those leaves the server unset, and the device
+    # then rejects the payload ("Missing server address") before connecting.
+    text(ike, "RemoteAddress", server)
+    text(ike, "RemoteIdentifier", server)
+    boolean(ike, "ExtendedAuthEnabled", False)
+    strings(ike, "RemoteCertificateAnchorUUID", [u_root])
+    # Apple's com.apple.vpn.managed IKEv2 schema binds the client identity with
+    # PayloadCertificateUUID, whose value is the PayloadUUID of the
+    # com.apple.security.pkcs12 payload in the same profile. The schema defines
+    # no UserCertificate key: a profile that names the identity through that key
+    # leaves it unbound, and the client then falls back to asking for a username.
+    # Whether the prompt is gone is confirmed by importing the profile on the
+    # target device, not here.
+    text(ike, "PayloadCertificateUUID", u_p12)
+
+def dns_body(p):
+    text(p, "DomainName", vpn_dns)
+    strings(p, "ServerAddresses", [dns_server])
+    strings(p, "SupplementalMatchDomains", [stats_domain])
+
+top = ET.Element("dict")
+text(top, "PayloadDisplayName", name)
+text(top, "PayloadOrganization", org)
+text(top, "PayloadDescription", "IKEv2 VPN through {}".format(server))
+text(top, "PayloadIdentifier", "ru.niakrisn.ssh-gate.{}".format(client))
+text(top, "PayloadType", "Configuration")
+text(top, "PayloadUUID", prof)
+integer(top, "PayloadVersion", 1)
+boolean(top, "PayloadRemovalDisallowed", False)
+ET.SubElement(top, "key").text = "PayloadContent"
+content = ET.SubElement(top, "array")
+for el in (
+    payload("com.apple.security.pem", u_root, "ssh-gate root CA", root_ca_body),
+    payload("com.apple.security.pkcs12", u_p12, "ssh-gate client identity", p12_body),
+    payload("com.apple.vpn.managed", u_vpn, name, vpn_body),
+    payload("com.apple.managed.dns", u_dns, "ssh-gate tunnel DNS", dns_body),
+):
+    content.append(el)
+
+root_el = ET.Element("plist", {"version": "1.0"})
+root_el.append(top)
+
+with open(out, "wb") as fh:
+    fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
+    fh.write(b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+             b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n')
+    ET.ElementTree(root_el).write(fh, encoding="UTF-8", xml_declaration=False)
+    fh.write(b"\n")
+PY
+    then
+        rm -f "$out.new"
+        die "failed to write the profile for $id"
+    fi
+    chmod 600 "$out.new"
+    mv -f "$out.new" "$out"
+}
+
+# ensure_exports
+ensure_exports() {
+    [ -d "$exports_dir" ] || { mkdir -p "$exports_dir" || die "cannot create $exports_dir"; }
+    chmod 700 "$exports_dir"
+}
+
+# Build both matching artifacts in the private scratch directory before
+# replacing either existing export. Restore the old pair on a publish error.
+write_exports() {
+    local id="$1" key="$2" crt="$3" pass_file="$4" target="$exports_dir"
+    mkdir "$tmp/exports"
+    exports_dir="$tmp/exports"
+    make_p12 "$exports_dir/$id.p12" "$id" "$key" "$crt" "$ca_crt" "$pass_file"
+    mobileconfig "$exports_dir/$id.mobileconfig" "$id" "$pass_file"
+    exports_dir="$target"
+    publish_target="$target"
+    publish_id="$id"
+    publish_old_p12=0
+    publish_old_profile=0
+    if [ -e "$target/$id.p12" ]; then
+        cp -p "$target/$id.p12" "$tmp/previous.p12" || die "cannot back up existing PKCS#12"
+        publish_old_p12=1
+    fi
+    if [ -e "$target/$id.mobileconfig" ]; then
+        cp -p "$target/$id.mobileconfig" "$tmp/previous.mobileconfig" || die "cannot back up existing profile"
+        publish_old_profile=1
+    fi
+    publish_restore=1
+    mv -f "$tmp/exports/$id.p12" "$target/$id.p12" || die "cannot install PKCS#12 for $id"
+    mv -f "$tmp/exports/$id.mobileconfig" "$target/$id.mobileconfig" || die "cannot install profile for $id"
+    publish_restore=0
+}
+
+# --- commands ---
+
+cmd_init() {
+    local existing="" f kind key cert cert_id
+    for f in "$ca_key" "$ca_crt" "$server_key" "$server_crt" "$web_key" "$web_crt" "$client_ca"; do
+        [ -e "$f" ] && existing="$existing $f"
+    done
+    if [ -n "$existing" ]; then
+        die "refusing to overwrite: the PKI already exists:$existing (init changes nothing)"
+    fi
+    # nothing existed before, so removing the files this run creates undoes a
+    # partial init; directories are removed only when left empty
+    init_rollback() {
+        rm -f "$ca_key" "$ca_crt" "$server_key" "$server_crt" "$web_key" "$web_crt" "$client_ca"
+        rmdir "$root/pki" "$root/vpn" 2>/dev/null || true
+    }
+    make_tmp
+    (umask 077; mkdir -p "$root/pki" "$root/vpn") \
+        || { init_rollback; die "cannot create directories under $root"; }
+    chmod 700 "$root/pki"
+    # 0711, not 0700: the transparent service runs DynamicUser=yes and reads
+    # the public server.crt and client-ca.crt from this directory directly.
+    # Traverse without listing keeps private keys unreadable to that account.
+    chmod 711 "$root/vpn"
+
+    gen_key "$ca_key" || { init_rollback; die "failed to generate the CA key"; }
+    gen_key "$server_key" || { init_rollback; die "failed to generate the IKE server key"; }
+    gen_key "$web_key" || { init_rollback; die "failed to generate the HTTPS server key"; }
+
+    cat > "$tmp/ca.cnf" <<EOF
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_ca
+
+[req_dn]
+C = $COUNTRY
+ST = $STATE
+L = $LOCALITY
+O = $ORGANIZATION
+OU = $ORGANIZATIONAL_UNIT
+CN = $CA_COMMON_NAME
+emailAddress = $CA_EMAIL
+
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+EOF
+    if ! (umask 077; openssl req -config "$tmp/ca.cnf" -key "$ca_key" -new -x509 \
+        -days "$CA_DAYS" -sha256 -out "$ca_crt.tmp" 2>/dev/null); then
+        rm -f "$ca_crt.tmp"
+        init_rollback
+        die "failed to create the CA certificate"
+    fi
+    mv -f "$ca_crt.tmp" "$ca_crt"
+    chmod 644 "$ca_crt"
+
+    for kind in server web; do
+        if [ "$kind" = "server" ]; then
+            key="$server_key"
+            cert="$server_crt"
+            cert_id="$SERVER_ID"
+        else
+            key="$web_key"
+            cert="$web_crt"
+            cert_id="$WEB_SERVER_ID"
+        fi
+        cat > "$tmp/$kind.cnf" <<EOF
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+C = $COUNTRY
+ST = $STATE
+L = $LOCALITY
+O = $ORGANIZATION
+OU = $ORGANIZATIONAL_UNIT
+CN = $cert_id
+EOF
+        (umask 077; openssl req -config "$tmp/$kind.cnf" -key "$key" -new \
+            -out "$tmp/$kind.csr" 2>/dev/null) \
+            || { init_rollback; die "failed to create the $kind certificate request"; }
+        leaf_ext "serverAuth" > "$tmp/$kind.ext"
+        printf 'subjectAltName = DNS:%s\n' "$cert_id" >> "$tmp/$kind.ext"
+        sign_cert "$tmp/$kind.csr" "$ca_crt" "$ca_key" "$LEAF_DAYS" "$tmp/$kind.ext" "$cert" \
+            || { init_rollback; die "failed to sign the $kind certificate"; }
+    done
+
+    cp "$ca_crt" "$client_ca.tmp" && mv -f "$client_ca.tmp" "$client_ca" \
+        || { init_rollback; die "failed to install $client_ca"; }
+    chmod 644 "$client_ca"
+    ensure_exports
+
+    printf 'ssh-gate-vpn-pki: initialized PKI under %s\n' "$root"
+    printf 'ssh-gate-vpn-pki:   CA      %s\n' "$ca_crt"
+    printf 'ssh-gate-vpn-pki:   IKE     %s (SAN %s)\n' "$server_crt" "$SERVER_ID"
+    printf 'ssh-gate-vpn-pki:   HTTPS   %s (SAN %s)\n' "$web_crt" "$WEB_SERVER_ID"
+}
+
+cmd_web_cert() {
+    require_ca
+    [ -s "$web_key" ] || die "the HTTPS key does not exist under $root, run init first"
+    openssl pkey -in "$web_key" -noout >/dev/null 2>&1 || die "the HTTPS key is unreadable"
+    make_tmp
+
+    cat > "$tmp/web.cnf" <<EOF
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+C = $COUNTRY
+ST = $STATE
+L = $LOCALITY
+O = $ORGANIZATION
+OU = $ORGANIZATIONAL_UNIT
+CN = $WEB_SERVER_ID
+EOF
+    (umask 077; openssl req -config "$tmp/web.cnf" -key "$web_key" -new \
+        -out "$tmp/web.csr" 2>/dev/null) \
+        || die "failed to create the HTTPS certificate request"
+    leaf_ext "serverAuth" > "$tmp/web.ext"
+    printf 'subjectAltName = DNS:%s\n' "$WEB_SERVER_ID" >> "$tmp/web.ext"
+    sign_cert "$tmp/web.csr" "$ca_crt" "$ca_key" "$LEAF_DAYS" "$tmp/web.ext" "$tmp/web.crt" \
+        || die "failed to sign the HTTPS certificate"
+    openssl verify -CAfile "$ca_crt" "$tmp/web.crt" >/dev/null 2>&1 \
+        || die "the new HTTPS certificate does not verify against the CA"
+    openssl x509 -in "$tmp/web.crt" -noout -checkhost "$WEB_SERVER_ID" >/dev/null 2>&1 \
+        || die "the new HTTPS certificate does not have SAN $WEB_SERVER_ID"
+    openssl x509 -in "$tmp/web.crt" -pubkey -noout 2>/dev/null \
+        | openssl pkey -pubin -outform DER > "$tmp/web.cert.pub.der" 2>/dev/null \
+        || die "failed to read the new HTTPS public key"
+    openssl pkey -in "$web_key" -pubout -outform DER > "$tmp/web.key.pub.der" 2>/dev/null \
+        || die "failed to read the HTTPS key public part"
+    cmp -s "$tmp/web.cert.pub.der" "$tmp/web.key.pub.der" \
+        || die "the new HTTPS certificate does not match web.key"
+    openssl x509 -in "$server_crt" -pubkey -noout 2>/dev/null \
+        | openssl pkey -pubin -outform DER > "$tmp/ike.pub.der" 2>/dev/null \
+        || die "failed to read the IKE public key"
+    cmp -s "$tmp/web.cert.pub.der" "$tmp/ike.pub.der" \
+        && die "the HTTPS certificate must use a separate key from IKE"
+
+    cp "$tmp/web.crt" "$web_crt.new" || die "failed to stage the new HTTPS certificate"
+    chmod 644 "$web_crt.new"
+    mv -f -- "$web_crt.new" "$web_crt" || die "failed to install the new HTTPS certificate"
+    printf 'ssh-gate-vpn-pki: reissued HTTPS certificate %s (SAN %s); CA and client certificates unchanged\n' "$web_crt" "$WEB_SERVER_ID"
+}
+
+cmd_issue() {
+    validate_client_id "$client_id"
+    require_ca
+    [ ! -e "$client_dir" ] || die "client '$client_id' already exists"
+    ensure_exports
+    [ -d "$clients_dir" ] || (umask 077; mkdir -p "$clients_dir")
+    mkdir "$client_dir" || die "client '$client_id' already exists"
+    issue_pending=1
+    chmod 700 "$client_dir"
+
+    local key="$client_dir/client.key" crt="$client_dir/client.crt"
+    local cn="${client_id}.${VPN_DNS}"
+    local pass_file
+    make_tmp
+
+    gen_key "$key" \
+        || fail_client "$client_id" "failed to generate the client key for $client_id"
+    cat > "$tmp/client.cnf" <<EOF
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+C = $COUNTRY
+ST = $STATE
+L = $LOCALITY
+O = $ORGANIZATION
+OU = $ORGANIZATIONAL_UNIT
+CN = $cn
+EOF
+    (umask 077; openssl req -config "$tmp/client.cnf" -key "$key" -new \
+        -out "$tmp/client.csr" 2>/dev/null) \
+        || fail_client "$client_id" "failed to create the certificate request for $client_id"
+    leaf_ext "clientAuth" > "$tmp/client.ext"
+    printf 'subjectAltName = DNS:%s\n' "$cn" >> "$tmp/client.ext"
+    sign_cert "$tmp/client.csr" "$ca_crt" "$ca_key" "$LEAF_DAYS" "$tmp/client.ext" "$crt" \
+        || fail_client "$client_id" "failed to sign the certificate for $client_id"
+
+    openssl verify -CAfile "$ca_crt" "$crt" >/dev/null 2>&1 \
+        || fail_client "$client_id" "the issued certificate for $client_id does not verify against the CA"
+
+    # One passphrase for this run: the same file encrypts the PKCS#12 and feeds
+    # the Password field of the profile, then goes away with the scratch
+    # directory. Nothing keeps it, so a lost profile cannot be recovered by
+    # re-reading a stored passphrase - export again instead.
+    pass_file=$(make_pass "$client_id") \
+        || fail_client "$client_id" "failed to generate the export passphrase for $client_id"
+    write_exports "$client_id" "$key" "$crt" "$pass_file"
+    rm -f "$pass_file"
+    issue_pending=0
+
+    printf 'ssh-gate-vpn-pki: issued client %s\n' "$client_id"
+    printf 'ssh-gate-vpn-pki:   certificate %s\n' "$crt"
+    printf 'ssh-gate-vpn-pki:   PKCS#12     %s\n' "$exports_dir/$client_id.p12"
+    printf 'ssh-gate-vpn-pki:   profile     %s\n' "$exports_dir/$client_id.mobileconfig"
+}
+
+cmd_list() {
+    printf '%-18s  %-17s  %-17s\n' 'CLIENT' 'NOT_BEFORE' 'NOT_AFTER'
+    [ -d "$clients_dir" ] || return 0
+    local dir crt nb na id
+    for dir in "$clients_dir"/*; do
+        [ -d "$dir" ] || continue
+        crt="$dir/client.crt"
+        [ -f "$crt" ] || continue
+        id=${dir##*/}
+        nb=$(openssl x509 -in "$crt" -noout -startdate 2>/dev/null | sed 's/^notBefore=//')
+        na=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+        printf '%-18s  %-17s  %-17s\n' "$id" "$nb" "$na"
+    done
+}
+
+cmd_export() {
+    validate_client_id "$client_id"
+    require_ca
+    local key="$client_dir/client.key" crt="$client_dir/client.crt"
+    local pass_file
+    [ -d "$client_dir" ] && [ -f "$key" ] && [ -f "$crt" ] \
+        || die "client '$client_id' was not issued under $root"
+    openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1 \
+        || die "the certificate of '$client_id' is expired or not yet valid"
+    openssl verify -CAfile "$ca_crt" "$crt" >/dev/null 2>&1 \
+        || die "the certificate of '$client_id' does not verify against the CA"
+
+    ensure_exports
+    make_tmp
+    # A re-export generates a new passphrase; the previous profile and its
+    # Password stop matching the new .p12, so hand the device this profile, not
+    # an older copy.
+    pass_file=$(make_pass "$client_id") \
+        || die "failed to generate the export passphrase for $client_id"
+    write_exports "$client_id" "$key" "$crt" "$pass_file"
+    rm -f "$pass_file"
+
+    printf 'ssh-gate-vpn-pki: exported %s\n' "$client_id"
+    printf 'ssh-gate-vpn-pki:   PKCS#12 %s\n' "$exports_dir/$client_id.p12"
+    printf 'ssh-gate-vpn-pki:   profile %s\n' "$exports_dir/$client_id.mobileconfig"
+}
+
+case "$command" in
+    init) cmd_init ;;
+    web-cert) cmd_web_cert ;;
+    list) cmd_list ;;
+    issue) cmd_issue ;;
+    export) cmd_export ;;
+    *) die "unknown command: ${command:-(none)} (see --help)" ;;
+esac

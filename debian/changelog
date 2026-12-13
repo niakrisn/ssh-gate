@@ -1,3 +1,207 @@
+ssh-gate (1.0.0-1~deb13u1) trixie; urgency=medium
+
+  * Release the unified proxy and managed IKEv2 service for Debian 13.
+  * Require a clean installation and new device profiles for 0.8 users.
+  * Document the Safari limitation for administrative HTTPS access.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Sun, 13 Dec 2026 12:24:00 +0300
+
+ssh-gate (1.0.0~rc2-1~deb13u1) trixie; urgency=medium
+
+  * Set and restore the VPN interface MTU, defaulting to 1360 bytes.
+  * Report IKEv2 connection stages and certificate failures in the journal.
+  * Label Apple profiles by organization, short profile ID and gateway.
+  * Correct server certificate validity and report admin access denials.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Sun, 13 Dec 2026 12:00:00 +0300
+
+ssh-gate (1.0.0~rc1-1~deb13u1) trixie; urgency=medium
+
+  * Build the shared proxy and VPN daemon with local administration.
+  * Install one service under a dedicated account, with a loopback-only
+    SOCKS5 configuration and an optional VPN service drop-in.
+  * Keep existing installations and credentials separate from the new PKI.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Sat, 12 Dec 2026 16:00:00 +0300
+
+ssh-gate (0.8.0-13) unstable; urgency=medium
+
+  * Check client certificate usage across the IKE trust chain and expire
+    retired IKE sessions separately from pending handshakes.
+  * Preserve TCP half-closes during protocol detection.
+  * Add VPN connection pagination and test the patched IKE packages.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Sat, 12 Dec 2026 11:00:00 +0300
+
+ssh-gate (0.8.0-12) unstable; urgency=medium
+
+  * Document that the VPN service manages its TUN interface, routes and
+    firewall rules, and restores them after detected changes.
+  * Correct the Debian 13 package version in the installation instructions.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Fri, 11 Dec 2026 12:00:00 +0300
+
+ssh-gate (0.8.0-11) unstable; urgency=medium
+
+  * Move VPN policy rule ownership to the transparent service. VPN setup and
+    service state are managed by the operator.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Thu, 10 Dec 2026 12:00:00 +0300
+
+ssh-gate (0.8.0-10) unstable; urgency=medium
+
+  * Add a VPN-only HTTPS statistics API and read-only peer/connection pages;
+    keep per-client details behind the client-certificate allowlist.
+  * Add private-only stats.niakrisn.ru split DNS and route that name to the
+    VPN resolver from iOS profiles while leaving other DNS names on the SSH
+    tunnel. Keep sg.niakrisn.ru as the public IKE identity.
+  * Use a separate HTTPS certificate for stats.niakrisn.ru, exempt the local
+    HTTPS endpoint from TPROXY and restrict it to VPN clients.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 21:16:56 +0300
+
+ssh-gate (0.8.0-9) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki issues coordinated CA, server and client certificate
+    subjects for the sg.niakrisn.ru VPN identity, and creates separate IKE and
+    HTTPS server keys. Update the iOS profile identity and document staged CA
+    rotation with backup and rollback steps.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 18:18:41 +0300
+
+ssh-gate (0.8.0-8) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki disables automatic VPN reconnection and names the Apple
+    profile and VPN connection Work.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 14:55:08 +0300
+
+ssh-gate (0.8.0-7) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki addresses the IKEv2 server with the keys Apple's
+    com.apple.vpn.managed schema defines: RemoteAddress ("The IP address or
+    host name of the VPN server.") and RemoteIdentifier. It wrote ServerAddress
+    and ServerIdentifier, which that schema does not define, so the device found
+    no server and rejected the payload ("configuration is invalid: Missing
+    server address") before it could connect. The values, the generated PKCS#12
+    passphrase, the identity payload UUID, LocalIdentifier, the issued
+    certificates and keys and the trust anchors are unchanged: export still
+    never reissues, a device only needs the newly exported file. Whether the
+    device now imports the profile is confirmed by importing it, not by the
+    package build.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 13:36:40 +0300
+
+ssh-gate (0.8.0-6) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki binds the client identity of the Apple profile with
+    PayloadCertificateUUID instead of UserCertificate. Apple's
+    com.apple.vpn.managed IKEv2 schema defines PayloadCertificateUUID, whose
+    value is the PayloadUUID of the com.apple.security.pkcs12 payload in the
+    same profile, and does not define UserCertificate at all, so the installed
+    identity was never selected for IKEv2 machine authentication and the device
+    fell back to asking for a username. Certificates, keys, the embedded
+    PKCS#12 passphrase, LocalIdentifier and the trust anchors are unchanged:
+    export still never reissues, a device only needs the newly exported file.
+    Whether the device now imports and connects without that prompt is confirmed
+    by importing the profile on the device, not by the package build.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 13:12:22 +0300
+
+ssh-gate (0.8.0-5) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki encrypts every exported PKCS#12 with a fresh random
+    256-bit passphrase and writes that same value into the Password key of the
+    matching com.apple.security.pkcs12 payload, so the device unlocks the client
+    identity without the user typing anything: the explicit empty Password of
+    0.8.0-4 still prompted on iOS. The passphrase lives only in a 0600 file
+    inside the 0700 scratch directory, is handed to openssl and to the profile
+    writer as a path, is never printed and is never stored next to the export.
+    The consequence is documented: the profile holds the identity and its
+    passphrase together, so the file alone is enough to use the client
+    certificate and its theft is as serious as the theft of an unencrypted key.
+    The identity payload also declares PayloadCertificateFileName=<client-id>.p12
+    so the installed identity is not listed as "(null)". Issued keys and
+    certificates are untouched: export never reissues them, and a re-export
+    invalidates the profile delivered earlier, so the device needs the new one.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 12:13:33 +0300
+
+ssh-gate (0.8.0-4) unstable; urgency=medium
+
+  * ssh-gate-vpn-pki export now declares the empty PKCS#12 passphrase in the
+    com.apple.security.pkcs12 payload as an explicit Password key. Apple's
+    deployment guide says an undeclared passphrase makes the installer ask the
+    user to enter it, and iOS will not accept a blank answer, so the profile
+    could not be imported. The exported PKCS#12 stays passwordless: its bytes,
+    the payload type and every certificate and key are unchanged, only the
+    plist gains the key. Whether a device accepts the empty string is confirmed
+    on the target iOS device, not by this package.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 10:59:08 +0300
+
+ssh-gate (0.8.0-3) unstable; urgency=medium
+
+  * Final review polish with no runtime contract change: ssh-gate-vpn-pki
+    generates standard 3072-bit RSA keys, --help exits 0 while argument
+    mistakes stay nonzero, non-root runs need the exact value
+    SSH_GATE_VPN_PKI_ALLOW_NONROOT=1, and client ids are capped at one DNS
+    label (63 characters) with the tighter 64-character commonName limit of
+    "<id>.vpn.ssh-gate" refused up front instead of inside openssl.
+  * The two VPN units point Documentation= at the installed ssh-gate(1)
+    manual page and the project URL, and the deployment docs install under
+    /usr/share/doc/ssh-gate/deploy/ so the installed README's links resolve
+    outside the source tree.
+  * debian/rules normalises the systemd unit path only when debhelper used
+    the legacy /lib location (an unmatched *.service glob can no longer fail
+    a newer builder) and asserts all three units ship under /usr/lib either
+    way; the package key-material scan now also refuses .pem, .pfx, .csr,
+    .pkey and .ovpn files.
+  * Documentation and comment corrections: the steering remove contract says
+    canonical match (counters, padding and comments are normalised, byte
+    equality was never required), the unit comments state the documented
+    stop/restart propagation of Requires=+After= next to the explicit
+    PartOf= bind, and the install runbook reflects the live app-01
+    deployment, names the 0.8.0-3 artifact, filters the status check to
+    exit-a and states every client-id restriction.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 09:44:43 +0300
+
+ssh-gate (0.8.0-2) unstable; urgency=medium
+
+  * Fix the two delivery defects found on the first target deployment:
+    the systemd-networkd link sets ConfigureWithoutCarrier=yes, so the
+    pool address reaches the carrier-less TUN before the service binds
+    the DNS relay on it, and ssh-gate-vpn-pki init creates
+    /etc/ssh-gate/vpn mode 0711 so the DynamicUser service can traverse
+    it to server.crt and client-ca.crt. server.key stays 0600, the CA
+    directory stays 0700; existing live modes are not rewritten.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 08:55:06 +0300
+
+ssh-gate (0.8.0-1) unstable; urgency=medium
+
+  * Ship the transparent VPN entry: ssh-gate-transparent.service and
+    ssh-gate-vpn-network.service, the ssh-gate-vpn-pki and
+    ssh-gate-vpn-network tools, /etc/ssh-gate/transparent.yaml and
+    /etc/ssh-gate/vpn-network.conf as conffiles, and the systemd-networkd
+    TUN pair. Both VPN units install disabled and are never started or
+    enabled by the package; a running VPN is restarted on upgrade.
+  * Depend on openssl, nftables, iproute2, python3 and systemd (which
+    provides systemd-networkd on the target Debian).
+  * Keep /var/lib/ssh-gate-transparent, /etc/ssh-gate/pki and
+    /etc/ssh-gate/vpn on remove and purge; generated keys, certificates
+    and profiles are never part of the package.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Wed, 09 Dec 2026 01:11:53 +0300
+
+ssh-gate (0.7.1-1) unstable; urgency=medium
+
+  * Keep proxy listeners open when a newly accepted connection conflicts
+    with an existing client registration.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Thu, 26 Nov 2026 17:51:17 +0300
+
 ssh-gate (0.7.0-1) unstable; urgency=medium
 
   * Replace environment settings with a strict YAML configuration file.

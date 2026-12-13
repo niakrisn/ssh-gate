@@ -1,0 +1,87 @@
+# The embedded IKEv2 service creates and owns its VPN network. It requires
+# /dev/net/tun and CAP_NET_ADMIN; the operator supplies PKI and configuration.
+
+[Unit]
+Description=ssh-gate transparent TCP entry (TPROXY), DNS relay and embedded IKEv2 responder
+Documentation=man:ssh-gate(1) https://github.com/niakrisn/ssh-gate
+Wants=network-online.target
+After=network-online.target
+# Bound restart attempts prevent a persistent conflict from looping forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# READY=1 means the rule was checked and listeners are open. It says nothing
+# about the IKEv2 session or about any end-to-end path.
+Type=notify
+ExecStart=/usr/bin/ssh-gate --config /etc/ssh-gate/transparent.yaml
+
+# Its own account state and its own key pair, beside the proxy's.
+DynamicUser=yes
+StateDirectory=ssh-gate-transparent
+
+# The server's IKE private key arrives as a service credential: PID 1 reads
+# /etc/ssh-gate/vpn/server.key before the sandbox exists and hands the
+# service a copy at the path below, which is what vpn.ikev2.key_file names.
+# The file on disk can stay root-owned 0600 - the DynamicUser account cannot
+# open it and only ever opens the credential copy. The certificate and the
+# client CA hold no secret and load directly from /etc/ssh-gate/vpn/. The
+# HTTPS key is separate from the IKE key; neither the CA signing key under
+# /etc/ssh-gate/pki/ nor any other private key reaches this service.
+LoadCredential=server.key:/etc/ssh-gate/vpn/server.key
+# The placeholder lets a configuration without stats start without web.key.
+# When stats is enabled, loading it as a key fails explicitly in the app.
+SetCredential=web.key:missing
+LoadCredential=web.key:/etc/ssh-gate/vpn/web.key
+
+# The whole privilege request of this entry: CAP_NET_ADMIN for the
+# IP_TRANSPARENT socket option and for bringing the TUN link up, and
+# CAP_NET_BIND_SERVICE only while dns.relay.listen uses port 53. Move DNS
+# above 1024 and drop the second capability from both lines. Nothing else is
+# granted: no CAP_NET_RAW, no CAP_SYS_ADMIN.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# The same hardening as the packaged unit (debian/ssh-gate.service):
+# this entry gets a wider socket reach, so it gets no weaker sandbox. The
+# embedded responder is the one exception: PrivateDevices=yes would hide
+# /dev/net/tun, so devices stay visible but DevicePolicy=closed still denies
+# every one of them except the single read-write node below.
+PrivateTmp=yes
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+ProcSubset=pid
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=50000
+
+KillSignal=SIGTERM
+# Allow the drain and bounded netlink inspection and cleanup requests to finish.
+TimeoutStopSec=45
+
+# Restart unexpected failures within the bounded start limit above.
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

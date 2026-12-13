@@ -21,27 +21,40 @@ export GOFLAGS := -buildvcs=false
 # Fail here with a clear message instead of deep inside the build.
 # THIRD-PARTY-NOTICES is committed so that the build needs no extra network
 # access; the check keeps it from drifting away from go.mod unnoticed.
+# GOWORK=off: the module check and the notices have to describe the published
+# module set from go.mod, not the patched local copy used for compiling.
 execute_before_dh_auto_configure:
 	$(GO) version
-	$(GO) mod verify
+	GOWORK=off $(GO) mod download
+	GOWORK=off $(GO) mod verify
 	sh packaging/gen-notices.sh debian/notices.check
 	cmp debian/notices.check THIRD-PARTY-NOTICES || { \
 		echo "THIRD-PARTY-NOTICES is out of date; run: bash packaging/gen-notices.sh"; \
 		false; }
 
+# Generate the patched veepin copy and the Go workspace that selects it. The
+# staged tree carries no Git metadata, so the script verifies the source
+# against the committed manifest (patches/veepin/v0.9.9.sha256) instead.
+override_dh_auto_configure:
+	scripts/prepare-veepin.sh
+
+# The workspace file must be referenced by an absolute path; Go rejects a
+# relative GOWORK.
 override_dh_auto_build:
-	$(GO) build -trimpath -ldflags="-s -w" -o bin/ssh-gate .
+	GOWORK="$(CURDIR)/build/veepin.work" $(GO) build -trimpath -ldflags="-s -w" -o bin/ssh-gate ./cmd/ssh-gate
 
 override_dh_auto_test:
-	$(GO) test ./...
+	GOWORK="$(CURDIR)/build/veepin.work" $(GO) test ./... ./build/veepin-patched/ikev2 ./build/veepin-patched/internal/ikev2/ike
+	bin/ssh-gate -t --config deploy/v1/default.yaml
+	bin/ssh-gate -t --config deploy/v1/example.yaml
 
 override_dh_auto_install:
 	install -D -m 0755 bin/ssh-gate debian/tmp/usr/bin/ssh-gate
-	install -D -m 0644 debian/ssh-gate.config.yaml debian/tmp/etc/ssh-gate/config.yaml
-	install -D -m 0644 debian/rsyslog.conf debian/tmp/etc/rsyslog.d/40-ssh-gate.conf
+	install -D -m 0644 deploy/v1/default.yaml debian/tmp/etc/ssh-gate/config.yaml
+	install -D -m 0644 deploy/v1/vpn.conf debian/tmp/usr/share/ssh-gate/vpn.conf
 
 override_dh_auto_clean:
-	rm -rf bin debian/notices.check
+	rm -rf bin debian/notices.check build/veepin-patched build/veepin.work
 
 # The binary is linked with -s -w, so there is no debug info for dwz to
 # compress and nothing for dh_strip to collect.
@@ -50,18 +63,12 @@ override_dh_dwz:
 override_dh_strip:
 	dh_strip --no-automatic-dbgsym
 
-# The service starts on a fresh install too: with an empty ssh.servers list,
-# direct routes remain available while the operator configures the tunnel. On
-# upgrade the debhelper snippet restarts it (a plain restart, so a service the
-# 0.1.0 prerm stopped comes back as well).
-#
-# Older debhelper versions install the unit under /lib. Move it after the
-# maintainer snippets are generated so all packages use the canonical path.
+# Normalize older debhelper's /lib path after it generates the snippets.
 override_dh_installsystemd:
-	dh_installsystemd
-	if [ -f debian/ssh-gate/lib/systemd/system/ssh-gate.service ]; then \
-		mkdir -p debian/ssh-gate/usr/lib/systemd/system && \
-		mv debian/ssh-gate/lib/systemd/system/ssh-gate.service debian/ssh-gate/usr/lib/systemd/system/ && \
+	dh_installsystemd ssh-gate.service
+	if test -f debian/ssh-gate/lib/systemd/system/ssh-gate.service; then \
+		mkdir -p debian/ssh-gate/usr/lib/systemd/system; \
+		mv debian/ssh-gate/lib/systemd/system/ssh-gate.service debian/ssh-gate/usr/lib/systemd/system/; \
 		rmdir --ignore-fail-on-non-empty -p debian/ssh-gate/lib/systemd/system; \
 	fi
 	test -f debian/ssh-gate/usr/lib/systemd/system/ssh-gate.service

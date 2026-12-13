@@ -567,3 +567,65 @@ func TestDecidePublicIPCIDRBeforeTunnel(t *testing.T) {
 		}
 	}
 }
+
+// TestClassifierLegacyLiteralRules: decideHost matched the normalized text of
+// an IP literal against ordinary and regex rules, so an operator could pin a
+// single address with either spelling. The classifier must keep this: an
+// explicit-request literal stays a destination AND plain text for the old
+// rules, and the old order (private, then ip:, then text) still names the
+// reason.
+func TestClassifierLegacyLiteralRules(t *testing.T) {
+	for _, tc := range []struct{ rule, want string }{
+		{"203.0.113.7", "direct:203.0.113.7"},
+		{`re:^203[.]0[.]113[.]7$`, `direct:re:^203[.]0[.]113[.]7$`},
+	} {
+		rules, err := NewRuleEngine([]string{tc.rule})
+		if err != nil {
+			t.Fatalf("NewRuleEngine(%q): %v", tc.rule, err)
+		}
+		if route, reason := rules.decideHost("203.0.113.7"); route != RouteDirect || reason != tc.want {
+			t.Errorf("decideHost with rule %q = (%s, %s), want (direct, %s)", tc.rule, route, reason, tc.want)
+		}
+	}
+
+	rules, err := NewRuleEngine([]string{"203.0.113.7", "ip:203.0.113.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, reason := rules.decideHost("203.0.113.7"); route != RouteDirect || reason != "direct:ip:203.0.113.0/24" {
+		t.Errorf("decideHost = (%s, %s), want (direct, direct:ip:203.0.113.0/24): ip: must win over the text rule", route, reason)
+	}
+}
+
+// TestClassifierLegacyReasons: the reasons the access log already carries are
+// part of the contract. private outranks every rule for a local literal, a
+// domain rule answers without touching any resolver whatever the config
+// order, and an unlisted public literal stays tunnel (fallback).
+func TestClassifierLegacyReasons(t *testing.T) {
+	rules, err := NewRuleEngine([]string{"10.1.2.3", "ip:10.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, reason := rules.decideHost("10.1.2.3"); route != RouteDirect || reason != "private" {
+		t.Errorf("private literal = (%s, %s), want (direct, private)", route, reason)
+	}
+
+	rules, err = NewRuleEngine([]string{"ip:10.0.0.0/8", "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, reason := rules.decideHost("example.com"); route != RouteDirect || reason != "direct:example.com" {
+		t.Errorf("domain rule = (%s, %s), want (direct, direct:example.com)", route, reason)
+	}
+	if got := rules.dns.lookups.Load(); got != 0 {
+		t.Errorf("lookups = %d, want 0: a domain rule must not trigger resolution", got)
+	}
+
+	rules, err = NewRuleEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, reason := rules.decideHost("203.0.113.7"); route != RouteTunnel || reason != "fallback" {
+		t.Errorf("unlisted literal = (%s, %s), want (tunnel, fallback)", route, reason)
+	}
+}

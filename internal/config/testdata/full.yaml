@@ -1,0 +1,53 @@
+authentication:
+  company:
+    type: x509
+    organization: Example
+    domain: vpn.example.org
+
+resolvers:
+  local:
+    type: system
+  remote:
+    type: tcp
+    servers: ["1.1.1.1:53"]
+
+upstreams:
+  direct:
+    transport: direct
+    resolver: local
+  europe:
+    transport: ssh
+    resolver: remote
+    health_url: https://127.0.0.1:8443
+    servers:
+      - id: exit-1
+        address: exit.example.org:22
+        user: tunnel
+        transports: 4
+
+ingresses:
+  workstation:
+    type: socks5
+    listen: "127.0.0.1:1080"
+  employees:
+    type: ikev2
+    listen: "192.0.2.10"
+    id: vpn.example.org
+    pool: 10.77.0.0/24
+    authentication: company
+    dns_upstream: europe
+    critical: false
+
+access:
+  rules:
+    - match: {ingress: workstation}
+      action: allow
+    - match: {ingress: employees}
+      action: allow
+  default: deny
+
+routing:
+  rules:
+    - match: {ingress: workstation, domain: internal.example.org}
+      upstream: direct
+  default: europe

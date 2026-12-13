@@ -44,7 +44,10 @@ func (o *Opener) prepare(ctx context.Context, host string, port int) (destinatio
 	if err := ctx.Err(); err != nil {
 		return destination{}, err
 	}
-	route, reason := o.rules.decideHost(host)
+	// The shared classifier decides from the request name alone, before any
+	// DNS lookup or pool is touched.
+	initial := o.rules.Classify(DestinationFacts{Name: host, Source: NameRequest})
+	route, reason := initial.Route, initial.Reason
 	dst := destination{host: host, port: port, route: route, reason: reason}
 
 	var addrs []netip.Addr
@@ -54,10 +57,12 @@ func (o *Opener) prepare(ctx context.Context, host string, port int) (destinatio
 	} else {
 		addrs, _, err = o.rules.dns.resolveTunnel(ctx, host)
 		if err == nil {
-			if reason := o.rules.matchCIDR(addrs); reason != "" {
-				dst.route, dst.reason = RouteDirect, reason
-				// The tunnel answer selects the rule; only local policy may
-				// supply addresses for the resulting direct connection.
+			// The same classifier again, with the answers this request prepared:
+			// an ip: rule may select direct, and only local resolution may supply
+			// the addresses of that direct connection.
+			decision := o.rules.Classify(DestinationFacts{Name: host, Source: NameRequest, ResolvedIPs: addrs})
+			if decision.Route == RouteDirect {
+				dst.route, dst.reason = decision.Route, decision.Reason
 				addrs, err = o.rules.dns.localResolveAll(ctx, host)
 			}
 		}
@@ -124,7 +129,10 @@ func (o *Opener) Open(ctx context.Context, src, proto, host string, port int) (n
 	if maxAttempts <= 0 {
 		maxAttempts = 3
 	}
-	initialRoute, initialReason := o.rules.decideHost(host)
+	// The route is decided from the request name before a pool is chosen, so a
+	// direct name never reaches an SSH server or the DNS behind it.
+	initialDecision := o.rules.Classify(DestinationFacts{Name: host, Source: NameRequest})
+	initialRoute, initialReason := initialDecision.Route, initialDecision.Reason
 	if initialRoute == RouteTunnel {
 		if selector, ok := o.d.(*sshDialerSet); ok {
 			deadlineCtx, cancel := context.WithTimeout(ctx, budget)
@@ -238,6 +246,122 @@ func (o *Opener) Open(ctx context.Context, src, proto, host string, port int) (n
 		return nil, "", dst.route, dst.reason, err
 	}
 	return conn, ip.String(), dst.route, dst.reason, nil
+}
+
+// OpenPinned opens the flow to one fixed destination address, for a caller that
+// already knows the packet's original destination. Name and source only feed the
+// shared classifier: the connect address and port always come from dst, and no
+// resolver and no prepare step run, so a name hint can neither replace the
+// destination nor leak a DNS query.
+//
+// The route is decided once, before a pool is chosen, and the flow keeps it. A
+// tunnel decision never turns into a direct dial: no eligible SSH server, an
+// exhausted client-tunnel quota, a refused channel open, a lost deadline or a
+// cancellation all end in an error. The access check of the transparent entry
+// point belongs to that entry and runs before this call.
+//
+// The address is normalized as the classifier normalizes it (unmapped, no zone),
+// so the ip: rules, the ranking key and the dial describe one destination; a
+// link-local zone is therefore not usable here.
+func (o *Opener) OpenPinned(ctx context.Context, src, proto string, dst netip.AddrPort, name string, source NameSource) (net.Conn, string, Route, string, error) {
+	if !dst.IsValid() || dst.Port() == 0 {
+		return nil, "", RouteTunnel, "", errors.New("pinned destination: invalid address or port")
+	}
+	budget := o.dialTimeout
+	if budget <= 0 {
+		budget = 30 * time.Second
+	}
+	maxAttempts := o.maxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	deadlineCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	addr := dst.Addr().Unmap().WithZone("")
+	port := int(dst.Port())
+	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
+	pinned := destination{port: port, addrs: []netip.Addr{addr}}
+	// The name is a hint for the rules and for the access log, never the target.
+	host := name
+	if host == "" {
+		host = addr.String()
+	}
+
+	decision := o.rules.Classify(DestinationFacts{Name: name, Source: source, OriginalIP: addr})
+	route, reason := decision.Route, decision.Reason
+	pinned.route, pinned.reason = route, reason
+
+	if route == RouteDirect {
+		conn, ip, attempts, err := o.dialPrepared(deadlineCtx, src, proto, host, port, pinned, o.d, 1)
+		if err != nil {
+			return nil, "", RouteDirect, reason, fmt.Errorf("direct dial to %s failed: %w", target, withAttempts(err, attempts))
+		}
+		return conn, ip.String(), RouteDirect, reason, nil
+	}
+
+	// The tunnel needs the pool set: it owns the ranking, the transport choice and
+	// the per-server client-tunnel quota. Ranking keys on the original address, so
+	// one destination keeps the same server whatever name came with it.
+	var pools []*sshTransportPool
+	if selector, ok := o.d.(*sshDialerSet); ok {
+		pools = selector.rankedPools(src, addr.String(), o.hashKey)
+	}
+	if len(pools) == 0 {
+		return nil, "", route, reason, NewNetworkError("SSH dial", target, errors.New("no eligible SSH server"))
+	}
+
+	openBudget := &sshOpenBudget{limit: int64(maxAttempts)}
+	var lastErr error
+	for poolIndex, pool := range pools {
+		if err := deadlineCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		// Moving to another server costs one attempt; the rest of the budget still
+		// covers the client channel opens across all slots.
+		if poolIndex > 0 {
+			openBudget.take()
+		}
+		remaining := openBudget.remaining()
+		if remaining == 0 {
+			break
+		}
+		var release func()
+		if pool.quota != nil {
+			var err error
+			release, err = pool.quota.reserveTunnel()
+			if err != nil {
+				log.Warn().Str("server_id", pool.id).Str("limit_type", "client_tunnels").Err(err).Msg("SSH server quota exhausted")
+				return nil, "", route, reason, NewNetworkError("SSH dial", target, err)
+			}
+		}
+		poolCtx := contextWithDialer(deadlineCtx, pool)
+		dialCtx := context.WithValue(poolCtx, sshOpenBudgetKey{}, openBudget)
+		conn, ip, _, err := o.dialPrepared(dialCtx, src, proto, host, port, pinned, pool, remaining)
+		if err == nil {
+			if release != nil {
+				// The slot belongs to the flow: it comes back when the connection closes.
+				conn = &leaseConn{Conn: conn, release: release}
+			}
+			return conn, ip.String(), route, reason, nil
+		}
+		if release != nil {
+			release()
+		}
+		lastErr = err
+		if sshQuotaExhausted(err) || errors.Is(err, context.DeadlineExceeded) || deadlineCtx.Err() != nil || openBudget.remaining() == 0 {
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = errSSHOpenBudgetExhausted
+	}
+	err := error(NewNetworkError("SSH dial", target, lastErr))
+	if attempts := maxAttempts - openBudget.remaining(); attempts > 1 {
+		err = fmt.Errorf("%w (%d attempts)", err, attempts)
+	}
+	return nil, "", route, reason, err
 }
 
 type sshOpenBudgetKey struct{}

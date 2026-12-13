@@ -53,10 +53,15 @@ func familyMatches(f IPFamily, ip net.IP) bool {
 	}
 }
 
-// directDialer handles direct TCP connections with timeout.
-var directDialer = &net.Dialer{
-	Timeout:   5 * time.Second,
-	KeepAlive: 30 * time.Second,
+const (
+	directDialTimeout = 5 * time.Second
+	directKeepAlive   = 30 * time.Second
+)
+
+// newDirectDialer builds the dialer for direct connections. The dialer carries
+// no per-connection state.
+func newDirectDialer() *net.Dialer {
+	return &net.Dialer{Timeout: directDialTimeout, KeepAlive: directKeepAlive}
 }
 
 // dialDirectIP dials one already-resolved address with the direct dialer's
@@ -70,7 +75,7 @@ func dialDirectIP(ctx context.Context, ip netip.Addr, port int, family IPFamily)
 	if !ip.Is4() {
 		network = "tcp6"
 	}
-	conn, err := directDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	conn, err := newDirectDialer().DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	if err != nil {
 		return nil, fmt.Errorf("dial %s:%d: %w", ip, port, err)
 	}

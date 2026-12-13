@@ -1,0 +1,770 @@
+diff --git a/ikev2/server.go b/ikev2/server.go
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -24,6 +24,9 @@
+ 	"github.com/xen0bit/veepin/internal/vlog"
+ )
+ 
++// HandshakeEvent is a structured responder event with a local attempt ID.
++type HandshakeEvent = ike.HandshakeEvent
++
+ // AddressLifecycle receives the server's address events as direct calls, so a
+ // host process can keep its own state aligned with every lease before the
+ // address is used or reused.
+@@ -93,6 +96,10 @@
+ 	// VerifiedSessions requires mutual certificate authentication and an
+ 	// acknowledged IPv4 assignment. It replaces AddressLifecycle when enabled.
+ 	VerifiedSessions VerifiedSessions
++
++	// OnHandshake observes the certificate responder. It may run concurrently
++	// under an SA lock. Do not block or call back into the server.
++	OnHandshake func(HandshakeEvent)
+ 	// Pool6 is the internal IPv6 address pool (default fd00:10:10::/64). When set,
+ 	// clients are assigned an IPv6 address as well (dual-stack) via config mode.
+ 	Pool6 string
+@@ -316,6 +323,7 @@
+ 		ServerCert:             serverCert,
+ 		ClientCAs:              clientCAs,
+ 		VerifiedSessions:       cfg.VerifiedSessions,
++		OnHandshake:            cfg.OnHandshake,
+ 		IPTFS:                  cfg.IPTFS,
+ 		RequirePostQuantum:     cfg.PostQuantumOnly,
+ 		RequirePostQuantumAuth: cfg.PostQuantumOnly,
+diff --git a/ikev2/verified_sessions_test.go b/ikev2/verified_sessions_test.go
+--- a/ikev2/verified_sessions_test.go
++++ b/ikev2/verified_sessions_test.go
+@@ -87,18 +87,19 @@
+ }
+ 
+ type verifiedHooks struct {
+-	serveDone chan error
+-	plain     bool
+-	queue     chan []byte
+-	reading   chan struct{}
+-	resume    chan struct{}
+-	feed      *io.PipeWriter
+-	writing   chan struct{}
+-	leaves    chan *x509.Certificate
+-	assigned  chan verifiedEvent
+-	released  chan verifiedEvent
+-	onAssign  func() error
+-	onRelease func() error
++	onHandshake func(HandshakeEvent)
++	serveDone   chan error
++	plain       bool
++	queue       chan []byte
++	reading     chan struct{}
++	resume      chan struct{}
++	feed        *io.PipeWriter
++	writing     chan struct{}
++	leaves      chan *x509.Certificate
++	assigned    chan verifiedEvent
++	released    chan verifiedEvent
++	onAssign    func() error
++	onRelease   func() error
+ }
+ 
+ func (h *verifiedHooks) Assign(leaf *x509.Certificate, ip netip.Addr, id uint64) error {
+@@ -192,6 +193,7 @@
+ 	cfg := ServerConfig{
+ 		ListenIP: "127.0.0.1", Port500: testUDPPort(t), Port4500: testUDPPort(t),
+ 		LocalID: "vpn.example", Pool: pool, TUN: verifiedTUN{reader, hooks.queue, hooks.reading, hooks.resume, hooks.writing, make(chan struct{})}, DisableIPv6: true, VerifiedSessions: hooks,
++		OnHandshake:  hooks.onHandshake,
+ 		CertFile:     write("server.crt", "CERTIFICATE", server.Leaf.Raw),
+ 		KeyFile:      write("server.key", "PRIVATE KEY", key),
+ 		ClientCAFile: write("ca.crt", "CERTIFICATE", ca.Leaf.Raw),
+@@ -890,3 +892,35 @@
+ 		t.Fatal(err)
+ 	}
+ }
++
++func TestVerifiedHandshakeEvents(t *testing.T) {
++	for _, tc := range []struct {
++		name, identity, stage, reason string
++		refused                       error
++	}{
++		{"established", "one.example", "child_sa", "", nil},
++		{"identity", "other.example", "ike_auth", "identity_mismatch", nil},
++		{"registration", "one.example", "session", "registration_failed", errors.New("private reason")},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			events := make(chan HandshakeEvent, 8)
++			h := &verifiedHooks{onHandshake: func(e HandshakeEvent) { events <- e }, onAssign: func() error { return tc.refused }}
++			_, client := verifiedServer(t, h, "10.8.0.0/29")
++			_, err := client("one.example", tc.identity).Connect()
++			if (err == nil) != (tc.reason == "") {
++				t.Fatal("unexpected connection outcome", err)
++			}
++			start, end := verifiedNext(t, events), verifiedNext(t, events)
++			if start.Attempt == 0 || start.Stage != "ike_sa_init" || start.Result != "pending" || start.Attempt != end.Attempt || end.Stage != tc.stage || end.Reason != tc.reason || end.AssignError != tc.refused {
++				t.Fatalf("wrong events: %+v %+v", start, end)
++			}
++			if tc.reason == "" {
++				if end.Result != "established" || end.Session != verifiedNext(t, h.assigned).id {
++					t.Fatal("missing session", end)
++				}
++			} else if end.Result != "failed" || end.Session != 0 {
++				t.Fatal("incorrect rejection", end)
++			}
++		})
++	}
++}
+diff --git a/internal/ikev2/ike/child_info.go b/internal/ikev2/ike/child_info.go
+--- a/internal/ikev2/ike/child_info.go
++++ b/internal/ikev2/ike/child_info.go
+@@ -92,6 +92,9 @@
+ 	newSA.SendMsgID = 0
+ 	newSA.Children = sa.Children
+ 	newSA.verified = sa.verified
++	newSA.attempt = sa.attempt
++	newSA.handshakeReported = sa.handshakeReported
++	newSA.childReported = sa.childReported
+ 
+ 	// Register atomically with respect to Disconnect before transferring
+ 	// ownership. Lock the replacement until the exchange is complete.
+@@ -225,7 +228,7 @@
+ 	}
+ 	sa.Children[child.InboundSPI] = child
+ 	s.mu.Unlock()
+-	s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
++	sent := s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
+ 
+ 	s.log.Printf("ikev2: CREATE_CHILD_SA up with %s (in=%#x out=%#x)", remote, child.InboundSPI, child.OutboundSPI)
+ 	if s.cfg.DataPath != nil {
+@@ -233,6 +236,11 @@
+ 	}
+ 	if s.cfg.OnChildSA != nil {
+ 		s.cfg.OnChildSA(sa, child)
++	}
++	if sent {
++		s.observeChild(sa, true)
++	} else {
++		s.failHandshake(sa, "child_sa", "response_failed", nil)
+ 	}
+ }
+ 
+diff --git a/internal/ikev2/ike/intermediate.go b/internal/ikev2/ike/intermediate.go
+--- a/internal/ikev2/ike/intermediate.go
++++ b/internal/ikev2/ike/intermediate.go
+@@ -168,6 +168,7 @@
+ 		// Nothing was negotiated, so there is nothing this exchange could carry.
+ 		// Refusing is better than answering an empty message: it surfaces a peer
+ 		// that skipped negotiation instead of letting the handshake drift on.
++		s.failHandshake(sa, "ike_intermediate", "key_exchange_invalid", nil)
+ 		s.log.Printf("ikev2: IKE_INTERMEDIATE from %s but no additional key exchange was negotiated", remote)
+ 		s.respondEncryptedNotify(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+@@ -181,6 +182,7 @@
+ 		}
+ 		parsed, err := payload.ParseKE(in.Body)
+ 		if err != nil {
++			s.failHandshake(sa, "ike_intermediate", "key_exchange_invalid", nil)
+ 			s.log.Printf("ikev2: IKE_INTERMEDIATE KE parse from %s: %v", remote, err)
+ 			return
+ 		}
+@@ -188,6 +190,7 @@
+ 		break
+ 	}
+ 	if !found {
++		s.failHandshake(sa, "ike_intermediate", "key_exchange_invalid", nil)
+ 		s.log.Printf("ikev2: IKE_INTERMEDIATE from %s carried no KE payload", remote)
+ 		s.respondEncryptedNotify(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+@@ -195,6 +198,7 @@
+ 	if ke.Group != sa.ADDKEGroup {
+ 		// RFC 9370 section 2.1: the KE payload's method must match the n-th
+ 		// negotiated additional key exchange.
++		s.failHandshake(sa, "ike_intermediate", "key_exchange_invalid", nil)
+ 		s.log.Printf("ikev2: IKE_INTERMEDIATE from %s used method %d, negotiated %d", remote, ke.Group, sa.ADDKEGroup)
+ 		s.respondEncryptedNotify(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+@@ -202,6 +206,7 @@
+ 
+ 	ct, shared, err := kemEncapsulate(ke.Group, ke.KeyData)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_intermediate", "key_exchange_invalid", nil)
+ 		s.log.Printf("ikev2: IKE_INTERMEDIATE from %s: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+@@ -211,6 +216,7 @@
+ 	// chain is keyed by the SK_p in force for this exchange (RFC 9242 3.3).
+ 	reqInner, err := reencodeInners(inners)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_intermediate", "invalid_request", nil)
+ 		s.log.Printf("ikev2: IKE_INTERMEDIATE from %s: %v", remote, err)
+ 		return
+ 	}
+@@ -232,7 +238,9 @@
+ 
+ 	// Send under the *old* keys — the peer has not re-keyed either until it has
+ 	// this message — then re-key.
+-	s.respondEncrypted(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, b.FirstType(), respInner, remote)
++	if !s.respondEncrypted(sa, payload.IKE_INTERMEDIATE, hdr.MessageID, b.FirstType(), respInner, remote) {
++		s.failHandshake(sa, "ike_intermediate", "response_failed", nil)
++	}
+ 
+ 	sa.Keys = rekeyFromAdditionalExchange(sa.Suite, sa.Keys, shared, sa.Ni, sa.Nr, sa.InitiatorSPI, sa.ResponderSPI)
+ 	sa.State = StateIntermediate
+diff --git a/internal/ikev2/ike/handshake_events.go b/internal/ikev2/ike/handshake_events.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ikev2/ike/handshake_events.go
+@@ -0,0 +1,75 @@
++package ike
++
++import (
++	"crypto/x509"
++	"errors"
++)
++
++// HandshakeEvent describes a local responder decision. Attempt is a local
++// sequence number, independent of the wire SPIs. Only an established Child
++// SA reports a session. AssignError is the caller's own Assign error and
++// must be classified by the caller, never copied to a log.
++type HandshakeEvent struct {
++	Attempt               uint64
++	Stage, Result, Reason string
++	Session               uint64
++	AssignError           error
++}
++
++func (s *Server) reportHandshake(e HandshakeEvent) {
++	if notify := s.cfg.OnHandshake; notify != nil {
++		notify(e)
++	}
++}
++
++// These failures occur before there is an SA to track.
++func (s *Server) failInit(reason string) {
++	if s.cfg.OnHandshake != nil {
++		s.reportHandshake(HandshakeEvent{Attempt: s.nextAttempt.Add(1), Stage: "ike_sa_init", Result: "failed", Reason: reason})
++	}
++}
++
++// Called under sa.mu. A refused SA can remain pending until cleanup.
++// Neither a retransmission nor the expiry timer is a second failure.
++func (s *Server) failHandshake(sa *IKESA, stage, reason string, assignErr error) {
++	if sa.attempt == 0 || sa.handshakeReported {
++		return
++	}
++	sa.handshakeReported = true
++	s.reportHandshake(HandshakeEvent{Attempt: sa.attempt, Stage: stage, Result: "failed", Reason: reason, AssignError: assignErr})
++}
++
++func certificateReason(err error) string {
++	var unknown x509.UnknownAuthorityError
++	var invalid x509.CertificateInvalidError
++	switch {
++	case errors.As(err, &unknown):
++		return "certificate_untrusted"
++	case errors.As(err, &invalid):
++		switch invalid.Reason {
++		case x509.Expired:
++			return "certificate_time_invalid"
++		case x509.IncompatibleUsage:
++			return "certificate_usage"
++		}
++	}
++	return "certificate_invalid"
++}
++
++// An authenticated client can defer its first Child SA until CREATE_CHILD_SA.
++// Only its first installed data channel completes the connection.
++func (s *Server) observeChild(sa *IKESA, requested bool) {
++	if sa.attempt == 0 || sa.childReported || sa.verified == nil {
++		return
++	}
++	switch {
++	case len(sa.Children) > 0:
++		sa.childReported = true
++		sa.handshakeReported = true
++		s.reportHandshake(HandshakeEvent{Attempt: sa.attempt, Stage: "child_sa", Result: "established", Session: sa.verified.id})
++	case requested:
++		s.failHandshake(sa, "child_sa", "child_negotiation_failed", nil)
++	default:
++		s.reportHandshake(HandshakeEvent{Attempt: sa.attempt, Stage: "child_sa", Result: "pending"})
++	}
++}
+diff --git a/internal/ikev2/ike/handshake_events_test.go b/internal/ikev2/ike/handshake_events_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ikev2/ike/handshake_events_test.go
+@@ -0,0 +1,90 @@
++package ike
++
++import (
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++)
++
++func TestHandshakeTimeout(t *testing.T) {
++	var events []HandshakeEvent
++	s := &Server{cfg: Config{OnHandshake: func(e HandshakeEvent) { events = append(events, e) }}, byRSPI: map[uint64]*IKESA{}}
++	for _, id := range []uint64{1, 2, 3} {
++		sa := newIKESA()
++		sa.attempt = id
++		sa.ResponderSPI = id
++		sa.State = StateSAInitDone
++		s.byRSPI[id] = sa
++	}
++	rejected := s.byRSPI[2]
++	s.failHandshake(rejected, "ike_auth", "certificate_missing", nil)
++	s.failHandshake(rejected, "ike_auth", "certificate_missing", nil)
++	s.byRSPI[3].State = StateDeleting
++	s.expireUnfinished(time.Now().Add(3 * time.Minute))
++	if len(events) != 2 || events[0].Attempt != 2 || events[1].Attempt != 1 || events[1].Reason != "authentication_timeout" || events[1].Result != "failed" {
++		t.Fatalf("wrong outcomes: %+v", events)
++	}
++}
++
++func TestHandshakeCertificateReason(t *testing.T) {
++	for _, tc := range []struct {
++		err  error
++		want string
++	}{
++		{x509.UnknownAuthorityError{}, "certificate_untrusted"},
++		{x509.CertificateInvalidError{Reason: x509.Expired}, "certificate_time_invalid"},
++		{x509.CertificateInvalidError{Reason: x509.IncompatibleUsage}, "certificate_usage"},
++		{errors.New("private certificate data"), "certificate_invalid"},
++	} {
++		if got := certificateReason(fmt.Errorf("certificate: %w", tc.err)); got != tc.want {
++			t.Errorf("%s, want %s", got, tc.want)
++		}
++	}
++}
++
++func TestHandshakeDelayedChild(t *testing.T) {
++	var events []HandshakeEvent
++	s := &Server{cfg: Config{OnHandshake: func(e HandshakeEvent) { events = append(events, e) }}}
++	sa := newIKESA()
++	sa.attempt = 9
++	sa.verified = &verifiedSession{id: 11}
++	s.observeChild(sa, false)
++	sa.Children[1] = &ChildSA{}
++	s.observeChild(sa, true)
++	sa.Children[2] = &ChildSA{}
++	s.observeChild(sa, true)
++	if len(events) != 2 || events[0].Stage != "child_sa" || events[0].Result != "pending" || events[1].Result != "established" || events[1].Session != 11 {
++		t.Fatalf("delayed Child SA or rekey gave wrong outcome: %+v", events)
++	}
++}
++
++func TestHandshakeIntermediateTimeout(t *testing.T) {
++	var events []HandshakeEvent
++	sa := newIKESA()
++	sa.State = StateSAInitDone
++	sa.ADDKEGroup = 1
++	sa.attempt = 7
++	s := &Server{cfg: Config{OnHandshake: func(e HandshakeEvent) { events = append(events, e) }}, byRSPI: map[uint64]*IKESA{sa.ResponderSPI: sa}}
++	s.expireUnfinished(time.Now().Add(3 * time.Minute))
++	if len(events) != 1 || events[0].Stage != "ike_intermediate" || events[0].Reason != "key_exchange_timeout" {
++		t.Fatal(events)
++	}
++}
++
++func TestHandshakeChildRetry(t *testing.T) {
++	var events []HandshakeEvent
++	s := &Server{cfg: Config{OnHandshake: func(e HandshakeEvent) { events = append(events, e) }}}
++	sa := newIKESA()
++	sa.attempt = 9
++	sa.verified = &verifiedSession{id: 11}
++	s.observeChild(sa, true)
++	sa.Children[1] = &ChildSA{}
++	s.observeChild(sa, true)
++	sa.Children[2] = &ChildSA{}
++	s.observeChild(sa, true)
++	if len(events) != 2 || events[0].Result != "failed" || events[1].Result != "established" || events[1].Session != 11 {
++		t.Fatal(events)
++	}
++}
+diff --git a/internal/ikev2/ike/ike_auth.go b/internal/ikev2/ike/ike_auth.go
+--- a/internal/ikev2/ike/ike_auth.go
++++ b/internal/ikev2/ike/ike_auth.go
+@@ -34,11 +34,13 @@
+ 	authPay := findInner(inners, payload.TypeAUTH)
+ 	idiPay := findInner(inners, payload.TypeIDi)
+ 	if idiPay == nil {
++		s.failHandshake(sa, "ike_auth", "identity_missing", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+ 	idi, err := payload.ParseID(idiPay.Body)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_auth", "identity_invalid", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+ 	}
+@@ -47,6 +49,11 @@
+ 	sa.peerMobike = findMobikeSupported(inners)
+ 
+ 	if s.cfg.VerifiedSessions != nil && (authPay == nil || !checkableIDType(idi.Type)) {
++		reason := "identity_unsupported"
++		if authPay == nil {
++			reason = "auth_missing"
++		}
++		s.failHandshake(sa, "ike_auth", reason, nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+@@ -84,6 +91,7 @@
+ 
+ 	auth, err := payload.ParseAuth(authPay.Body)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_auth", "invalid_request", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.InvalidSyntax, remote)
+ 		return
+ 	}
+@@ -104,6 +112,7 @@
+ 
+ 	// PSK path (single round trip).
+ 	if s.cfg.VerifiedSessions != nil || auth.Method != payload.AuthSharedKeyMIC {
++		s.failHandshake(sa, "ike_auth", "auth_method_unsupported", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+@@ -134,6 +143,7 @@
+ // server certificate and return it with our chain and the Child SA.
+ func (s *Server) handleCertAuth(sa *IKESA, hdr payload.Header, inners []payload.RawPayload, auth payload.AuthPayload, remote *net.UDPAddr) {
+ 	if s.cfg.ClientCAs == nil || s.serverCred == nil {
++		s.failHandshake(sa, "ike_auth", "server_credentials_missing", nil)
+ 		s.log.Printf("ikev2: %s offered certificate auth but the server is not configured for it", remote)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+@@ -141,26 +151,31 @@
+ 
+ 	certs := findAllInner(inners, payload.TypeCERT)
+ 	if len(certs) == 0 {
++		s.failHandshake(sa, "ike_auth", "certificate_missing", nil)
+ 		s.log.Printf("ikev2: %s certificate auth with no CERT payload", remote)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+ 	leafDER, intermediates, perr := parseCertChain(certs)
+ 	if perr != nil {
++		s.failHandshake(sa, "ike_auth", "certificate_invalid", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+ 	leaf, err := verifyChainForUsage(leafDER, intermediates, s.cfg.ClientCAs, x509.ExtKeyUsageClientAuth)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_auth", certificateReason(err), nil)
+ 		s.log.Warnf("ikev2: %s certificate chain rejected: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+ 	if s.cfg.VerifiedSessions != nil && (leaf.IsCA || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth)) {
++		s.failHandshake(sa, "ike_auth", "certificate_usage", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+ 	if err := certMatchesID(leaf, sa.PeerID); err != nil {
++		s.failHandshake(sa, "ike_auth", "identity_mismatch", nil)
+ 		s.log.Printf("ikev2: %s certificate/identity mismatch: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+@@ -176,6 +191,7 @@
+ 		}
+ 	}
+ 	if err := verifyAuth(leaf.PublicKey, auth.Method, octets, auth.Data); err != nil {
++		s.failHandshake(sa, "ike_auth", "signature_invalid", nil)
+ 		s.log.Warnf("ikev2: %s certificate AUTH failed: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+@@ -186,6 +202,7 @@
+ 	respOctets := AuthOctets(sa.Suite.PRF, sa.ResponderSAInit, sa.Ni, sa.Keys.SKpr, localIDBody, sa.intAuth(sa.IKEAuthMsgID))
+ 	method, authData, err := signAuth(s.serverCred, respOctets, sa.peerSigHashes)
+ 	if err != nil {
++		s.failHandshake(sa, "ike_auth", "server_signature_failed", nil)
+ 		s.log.Printf("ikev2: signing server AUTH for %s: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+@@ -378,6 +395,7 @@
+ 	if cpPay != nil && s.cfg.AssignAddr != nil {
+ 		cpReply, aerr := s.buildCPReply(sa, cpPay)
+ 		if aerr != nil {
++			s.failHandshake(sa, "address", "address_assignment_failed", nil)
+ 			s.log.Warnf("ikev2: aborting IKE_AUTH from %s: address assignment failed: %v", remote, aerr)
+ 			s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 			return
+@@ -440,6 +458,11 @@
+ 
+ 	if s.cfg.VerifiedSessions != nil {
+ 		if err := s.assignVerified(sa, leaf); err != nil {
++			if sa.ClientIP.To4() == nil {
++				s.failHandshake(sa, "address", "ipv4_missing", nil)
++			} else {
++				s.failHandshake(sa, "session", "registration_failed", err)
++			}
+ 			s.log.Warnf("ikev2: session assignment failed: %v", err)
+ 			s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 			sa.State = StateClosed
+@@ -450,6 +473,7 @@
+ 	s.mu.Lock()
+ 	if sa.verified != nil && sa.verified.stopping {
+ 		s.mu.Unlock()
++		s.failHandshake(sa, "session", "session_stopping", nil)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+@@ -471,7 +495,7 @@
+ 		respChild.PeerAddr = remote
+ 	}
+ 
+-	s.respondEncrypted(sa, payload.IKE_AUTH, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
++	sent := s.respondEncrypted(sa, payload.IKE_AUTH, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
+ 	s.log.Printf("ikev2: established IKE SA with %s (id=%v, client ip=%v)", remote, sa.PeerID.Type, sa.ClientIP)
+ 
+ 	if respChild != nil {
+@@ -484,6 +508,12 @@
+ 		if s.cfg.OnChildSA != nil {
+ 			s.cfg.OnChildSA(sa, respChild)
+ 		}
++	}
++
++	if sent {
++		s.observeChild(sa, haveChild)
++	} else {
++		s.failHandshake(sa, "ike_auth", "response_failed", nil)
+ 	}
+ }
+ 
+diff --git a/internal/ikev2/ike/sa_init.go b/internal/ikev2/ike/sa_init.go
+--- a/internal/ikev2/ike/sa_init.go
++++ b/internal/ikev2/ike/sa_init.go
+@@ -28,6 +28,7 @@
+ 	kePay := msg.Find(payload.TypeKE)
+ 	noncePay := msg.Find(payload.TypeNonce)
+ 	if saPay == nil || kePay == nil || noncePay == nil {
++		s.failInit("invalid_request")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.InvalidSyntax)
+ 		return
+ 	}
+@@ -49,6 +50,7 @@
+ 		return
+ 	}
+ 	if r := s.gate.Admit(remote); r != dataplane.Admitted {
++		s.failInit("responder_busy")
+ 		s.log.Warnf("ikev2: refusing SA_INIT from %s: %v", remote, r)
+ 		return
+ 	}
+@@ -56,17 +58,20 @@
+ 
+ 	sa, err := payload.ParseSA(saPay.Body)
+ 	if err != nil {
++		s.failInit("invalid_request")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.InvalidSyntax)
+ 		return
+ 	}
+ 	suite, accepted, err := SelectIKESuite(sa)
+ 	if err != nil {
++		s.failInit("no_matching_proposal")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.NoProposalChosen)
+ 		return
+ 	}
+ 
+ 	ke, err := payload.ParseKE(kePay.Body)
+ 	if err != nil {
++		s.failInit("invalid_request")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.InvalidSyntax)
+ 		return
+ 	}
+@@ -78,22 +83,28 @@
+ 
+ 	dh, err := transform.DH(suite.DHID)
+ 	if err != nil {
++		s.failInit("no_matching_proposal")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.NoProposalChosen)
+ 		return
+ 	}
+ 	ourPub, err := dh.Generate()
+ 	if err != nil {
++		s.failInit("key_generation_failed")
+ 		s.log.Printf("ikev2: DH generate: %v", err)
+ 		return
+ 	}
+ 	shared, err := dh.ComputeSecret(ke.KeyData)
+ 	if err != nil {
+ 		s.log.Printf("ikev2: DH compute from %s: %v", remote, err)
++		s.failInit("invalid_request")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.InvalidSyntax)
+ 		return
+ 	}
+ 
+ 	newSA := newIKESA()
++	if s.cfg.OnHandshake != nil {
++		newSA.attempt = s.nextAttempt.Add(1)
++	}
+ 	newSA.InitiatorSPI = hdr.InitiatorSPI
+ 	newSA.ResponderSPI = newIKESPI()
+ 	newSA.WeAreInitiator = false
+@@ -155,6 +166,7 @@
+ 			s.log.Warnf("ikev2: refusing %s: post-quantum is required and the initiator "+
+ 				"proposed no ADDKE1 key exchange this server supports (RFC 9370, ML-KEM-768)", remote)
+ 		}
++		s.failInit("no_matching_proposal")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.NoProposalChosen)
+ 		return
+ 	}
+@@ -220,10 +232,18 @@
+ 	rspi := newSA.ResponderSPI
+ 
+ 	if !s.storeInitialSA(newSA) {
++		s.failInit("responder_busy")
+ 		s.sendUnauthNotify(hdr, remote, on4500, payload.TemporaryFailure)
+ 		return
+ 	}
+-	s.send(resp, remote, on4500)
++	if newSA.attempt != 0 {
++		s.reportHandshake(HandshakeEvent{Attempt: newSA.attempt, Stage: "ike_sa_init", Result: "pending"})
++	}
++	if !s.send(resp, remote, on4500) {
++		newSA.mu.Lock()
++		s.failHandshake(newSA, "ike_sa_init", "response_failed", nil)
++		newSA.mu.Unlock()
++	}
+ 	s.log.Printf("ikev2: SA_INIT done with %s (rSPI=%#x, encr=%d prf=%d dh=%d, nat=%v)",
+ 		remote, rspi, suite.EncrID, suite.PRFID, suite.DHID, natDetected)
+ }
+diff --git a/internal/ikev2/ike/secured.go b/internal/ikev2/ike/secured.go
+--- a/internal/ikev2/ike/secured.go
++++ b/internal/ikev2/ike/secured.go
+@@ -82,6 +82,14 @@
+ 
+ 	inners, err := parseInnerPayloads(firstInner, inner)
+ 	if err != nil {
++		if exchangeAllowed(sa.State, ex) {
++			switch ex {
++			case payload.IKE_AUTH:
++				s.failHandshake(sa, "ike_auth", "invalid_request", nil)
++			case payload.IKE_INTERMEDIATE:
++				s.failHandshake(sa, "ike_intermediate", "invalid_request", nil)
++			}
++		}
+ 		s.log.Printf("ikev2: %s from %s inner parse: %v", ex, remote, err)
+ 		return
+ 	}
+@@ -149,7 +157,7 @@
+ // request message ID, wrapping the supplied inner payload chain. The response
+ // is sent on whichever port the SA has floated to.
+ func (s *Server) respondEncrypted(sa *IKESA, ex payload.ExchangeType, msgID uint32,
+-	firstInner payload.PayloadType, innerChain []byte, remote *net.UDPAddr) {
++	firstInner payload.PayloadType, innerChain []byte, remote *net.UDPAddr) bool {
+ 
+ 	hdr := payload.Header{
+ 		InitiatorSPI: sa.InitiatorSPI,
+@@ -166,19 +174,26 @@
+ 		firstInner, innerChain, sa.fragEnabled)
+ 	if err != nil {
+ 		s.log.Printf("ikev2: build encrypted %s response: %v", ex, err)
+-		return
++		return false
+ 	}
+ 	if len(pkts) > 1 {
+ 		s.log.Printf("ikev2: fragmenting %s response (msgid %d) into %d RFC 7383 fragments", ex, msgID, len(pkts))
+ 	}
++	sent := true
+ 	for _, pkt := range pkts {
+-		s.send(pkt, remote, sa.OnPort4500)
+-	}
++		if !s.send(pkt, remote, sa.OnPort4500) {
++			sent = false
++		}
++	}
++	return sent
+ }
+ 
+ // respondEncryptedNotify sends an encrypted response carrying a single Notify.
+ func (s *Server) respondEncryptedNotify(sa *IKESA, ex payload.ExchangeType, msgID uint32,
+ 	nt payload.NotifyType, remote *net.UDPAddr) {
++	if ex == payload.CREATE_CHILD_SA && sa.verified != nil {
++		s.failHandshake(sa, "child_sa", "child_negotiation_failed", nil)
++	}
+ 
+ 	b := payload.NewBuilder()
+ 	b.Add(payload.TypeNotify, false, payload.MarshalNotify(payload.NotifyPayload{
+diff --git a/internal/ikev2/ike/server.go b/internal/ikev2/ike/server.go
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -10,6 +10,7 @@
+ 	"os"
+ 	"strconv"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xen0bit/veepin/dataplane"
+@@ -41,6 +42,7 @@
+ 	// the trust anchor their certificates must chain to.
+ 	ClientCAs        *x509.CertPool
+ 	VerifiedSessions VerifiedSessions
++	OnHandshake      func(HandshakeEvent)
+ 
+ 	// EAPCredentials, if non-nil, enables EAP-MSCHAPv2 username/password
+ 	// authentication. When a client omits the AUTH payload in IKE_AUTH (asking
+@@ -146,8 +148,9 @@
+ 
+ // Server is a userspace IKEv2 responder with NAT-T support.
+ type Server struct {
+-	cfg Config
+-	log *vlog.Logger
++	nextAttempt atomic.Uint64
++	cfg         Config
++	log         *vlog.Logger
+ 
+ 	tr *transport
+ 
+@@ -376,6 +379,12 @@
+ 				since = sa.retiredAt
+ 			}
+ 			if now.Sub(since) >= 2*time.Minute {
++				switch {
++				case sa.State == StateSAInitDone && sa.ADDKEGroup != 0:
++					s.failHandshake(sa, "ike_intermediate", "key_exchange_timeout", nil)
++				case sa.State != StateDeleting:
++					s.failHandshake(sa, "ike_auth", "authentication_timeout", nil)
++				}
+ 				sa.State = StateClosed
+ 				s.deleteSA(sa)
+ 			}
+@@ -759,10 +768,12 @@
+ }
+ 
+ // send transmits an IKE message to a peer on the correct port.
+-func (s *Server) send(pkt []byte, remote *net.UDPAddr, on4500 bool) {
++func (s *Server) send(pkt []byte, remote *net.UDPAddr, on4500 bool) bool {
+ 	if err := s.tr.sendIKE(pkt, remote, on4500); err != nil {
+ 		s.log.Warnf("ikev2: send error: %v", err)
+-	}
++		return false
++	}
++	return true
+ }
+ 
+ func (s *Server) lookupByRSPI(rspi uint64) *IKESA {
+@@ -810,6 +821,9 @@
+ }
+ 
+ func (s *Server) deleteSA(sa *IKESA) {
++	if sa.verified != nil && sa.ClientIP != nil {
++		s.failHandshake(sa, "child_sa", "child_missing", nil)
++	}
+ 	s.mu.Lock()
+ 	if s.byRSPI[sa.ResponderSPI] != sa {
+ 		s.mu.Unlock()
+diff --git a/internal/ikev2/ike/session.go b/internal/ikev2/ike/session.go
+--- a/internal/ikev2/ike/session.go
++++ b/internal/ikev2/ike/session.go
+@@ -93,6 +93,10 @@
+ type IKESA struct {
+ 	mu sync.Mutex
+ 
++	attempt           uint64
++	handshakeReported bool
++	childReported     bool
++
+ 	// SPIs identifying this IKE SA.
+ 	InitiatorSPI uint64
+ 	ResponderSPI uint64

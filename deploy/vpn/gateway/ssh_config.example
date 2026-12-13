@@ -1,0 +1,55 @@
+# ssh-gate VPN transport: SSH client configuration for the tunnel to the exit
+# host. Install as /etc/ssh-gate/vpn-transport.conf, owner root, mode 0644.
+# This file holds no secret: the transport key and the pinned host key are
+# separate files with their own permissions.
+#
+# The transport unit starts exactly one process:
+#   /usr/bin/ssh -F /etc/ssh-gate/vpn-transport.conf -N -T -w 70:70 vpn-exit
+# -N, -T and -w 70:70 stay on the unit command line so the pinned device numbers
+# are visible in "systemctl status". Do not add Tunnel or TunnelDevice here:
+# they would move the device numbers out of the unit and could contradict it.
+#
+# Set HostName to the exit host and check the two paths below, then pin the host
+# key once as described in deploy/vpn/gateway/README.md. The proxy does not read
+# this file and is not affected by it.
+#
+# Validated with "ssh -G vpn-exit" and "sshd -t" on OpenSSH 10.0p2 (Debian 13).
+
+Host vpn-exit
+    HostName 192.0.2.10
+    Port 22
+    User ssh-gate-vpn
+    AddressFamily inet
+
+    # One identity, no agent and no fallback to another key: the exit host
+    # authorizes this key only for the tunnel account and for device 70.
+    IdentityFile /etc/ssh-gate/vpn_transport_ed25519
+    IdentitiesOnly yes
+    PubkeyAuthentication yes
+    # Never wait for a password, passphrase or fingerprint prompt. Without this
+    # option a failing attempt can hold the unit open on the console.
+    BatchMode yes
+
+    # Accept only the key pinned in this file. The transport writes no host key
+    # and must not fall back to a host-wide or DNS-based approval.
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /etc/ssh-gate/vpn_known_hosts
+    GlobalKnownHostsFile /dev/null
+    VerifyHostKeyDNS no
+
+    # A tunnel the server refused has to end the process instead of leaving an
+    # established connection with no tunnel inside it. Checked on the stand:
+    # "ssh -N -T -w 70:71" against a key pinned to device 70 exits non-zero and
+    # leaves no ssh process behind.
+    ExitOnForwardFailure yes
+
+    # Bound the connect, then detect a silent break: after about
+    # ServerAliveInterval * ServerAliveCountMax seconds without an answer ssh
+    # gives up and exits, and systemd starts the next attempt after RestartSec.
+    ConnectTimeout 10
+    ServerAliveInterval 20
+    ServerAliveCountMax 3
+
+    # One unit, one connection, one tunnel: never reuse or share a connection.
+    ControlMaster no
+    ControlPath none

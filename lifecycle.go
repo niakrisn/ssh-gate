@@ -22,9 +22,16 @@ func newClientRegistry() *clientRegistry {
 }
 
 func (r *clientRegistry) add(c net.Conn) (*clientConn, bool) {
+	return r.addWithKey(c, c.RemoteAddr().String())
+}
+
+// addWithKey owns the flow under an explicit key. Naming only the peer is
+// enough while one peer address means one client, but an intercepted entry sees
+// the same client port reaching several original destinations: those flows
+// differ only by the local endpoint and must not evict each other.
+func (r *clientRegistry) addWithKey(c net.Conn, key string) (*clientConn, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	key := c.RemoteAddr().String()
 	if r.stopping || r.clients[key] != nil {
 		return nil, false
 	}
@@ -144,24 +151,48 @@ func (c *clientConn) CloseRead() error {
 	return nil
 }
 
+// transparentConnKey names a flow by both endpoints. The intercepted entry
+// uses it because one client port legitimately appears against several original
+// destinations at the same time. The NUL separator keeps two different
+// (remote, local) pairs from producing the same string.
+func transparentConnKey(c net.Conn) string {
+	return c.RemoteAddr().String() + "\x00" + c.LocalAddr().String()
+}
+
 type clientListener struct {
 	net.Listener
 	clients *clientRegistry
+	// key chooses the ownership key. nil keeps the peer-only key that the HTTP
+	// and SOCKS5 entries have always used; the transparent entry sets it to
+	// transparentConnKey.
+	key func(net.Conn) string
+}
+
+func (l *clientListener) ownershipKey(c net.Conn) string {
+	if l.key != nil {
+		return l.key(c)
+	}
+	return c.RemoteAddr().String()
 }
 
 func (l *clientListener) Accept() (net.Conn, error) {
-	if !l.clients.beginAccept() {
-		return nil, net.ErrClosed
-	}
-	defer l.clients.endAccept()
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	owned, ok := l.clients.add(c)
-	if !ok {
+	for {
+		if !l.clients.beginAccept() {
+			return nil, net.ErrClosed
+		}
+		c, err := l.Listener.Accept()
+		if err != nil {
+			l.clients.endAccept()
+			return nil, err
+		}
+		owned, ok := l.clients.addWithKey(c, l.ownershipKey(c))
+		if ok {
+			l.clients.endAccept()
+			return owned, nil
+		}
+		// A rejected client does not close the listener. Check for shutdown
+		// again before accepting another connection.
 		c.Close()
-		return nil, net.ErrClosed
+		l.clients.endAccept()
 	}
-	return owned, nil
 }

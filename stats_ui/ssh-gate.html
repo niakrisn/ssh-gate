@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SSH connections | ssh-gate</title>
+  <link rel="stylesheet" href="/stats.css">
+  <script src="/connections.js"></script>
+<script src="/stats.js" defer></script>
+</head>
+<body data-page="ssh-gate">
+  <header class="topbar">
+    <a class="brand" href="/veepin">ssh-gate <span>VPN status</span></a>
+    <nav aria-label="Statistics pages">
+      <a href="/veepin">VPN peers</a>
+      <a aria-current="page" href="/ssh-gate">SSH connections</a>
+    </nav>
+  </header>
+  <main class="page">
+    <div class="page-heading">
+      <div>
+        <p class="eyebrow">SSH GATE</p>
+        <h1>Connections</h1>
+        <p class="lede">Active and recent connections through SSH transports.</p>
+      </div>
+      <span class="live-label">Current snapshot</span>
+    </div>
+
+    <section class="metrics" aria-label="Service summary">
+      <article class="metric"><span>VPN peers</span><strong data-summary="vpn_peers">—</strong></article>
+      <article class="metric"><span>VPN received</span><strong data-summary="vpn_rx_bytes">—</strong></article>
+      <article class="metric"><span>VPN sent</span><strong data-summary="vpn_tx_bytes">—</strong></article>
+      <article class="metric"><span>SSH tunnel</span><strong data-summary="ssh_connected">—</strong></article>
+      <article class="metric"><span>Active connections</span><strong data-summary="active_connections">—</strong></article>
+      <article class="metric"><span>Service uptime</span><strong data-summary="uptime_s">—</strong></article>
+    </section>
+
+    <section class="panel" aria-labelledby="connections-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="connections-title">Connection details</h2>
+          <p>Detailed connection history is available to approved administrators.</p>
+        </div>
+      </div>
+      <form class="filters" id="connection-filters">
+        <label>View
+          <select name="tab" id="tab">
+            <option value="active">Active</option>
+            <option value="history">History</option>
+          </select>
+        </label>
+        <label>Protocol
+          <select name="proto" id="proto">
+            <option value="">All</option>
+            <option value="transparent">Transparent</option>
+            <option value="socks5">SOCKS5</option>
+            <option value="http">HTTP</option>
+          </select>
+        </label>
+        <label class="filter-search">Search host or source
+          <input name="q" id="q" type="search" autocomplete="off">
+        </label>
+        <button type="submit">Apply filters</button>
+      </form>
+      <nav aria-label="Connection pages">
+        <button id="prev" disabled>Previous</button>
+        <span id="page-info"></span>
+        <button id="next" disabled>Next</button>
+      </nav>
+      <p class="status" id="connection-status" role="status" aria-live="polite">Loading connection details…</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Protocol</th><th>Source</th><th>Destination</th><th>State</th><th>Duration</th><th>Sent</th><th>Received</th></tr>
+          </thead>
+          <tbody id="connection-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <footer class="footer">ssh-gate · VPN-only statistics</footer>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# Applies to xfrm70 only, by exact name.
+#
+# Install as /etc/systemd/network/70-ssh-gate-vpn-xfrm70.network.
+# No address here: routes and policy routing for the client pool belong to the
+# V4 configuration, and the VPN address pool is not on this link.
+[Match]
+Name=xfrm70
+
+[Network]
+# An XFRM interface reports no carrier of its own. Let systemd-networkd manage
+# and bring up the link anyway so that it is ready before the first IKEv2
+# exchange instead of being started by whatever process needs it.
+ConfigureWithoutCarrier=yes

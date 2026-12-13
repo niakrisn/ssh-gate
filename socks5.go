@@ -239,6 +239,15 @@ type logConn struct {
 	t0       time.Time
 	closed   atomic.Bool
 	connInfo
+
+	// Overrides for the transparent entry only; nil for HTTP and SOCKS5,
+	// whose access lines stay exactly as before. clientGone names a relay
+	// that ended because the client closed or reset its side while the
+	// upstream stayed whole: that gets client_closed instead of ok when no
+	// relay error was recorded. downOverride reports the bytes the relay
+	// delivered to the client rather than the bytes read from upstream.
+	clientGone   func() bool
+	downOverride func() int64
 }
 
 func (l *logConn) Read(p []byte) (int, error) {
@@ -297,9 +306,18 @@ func (l *logConn) Close() error {
 	ms := time.Since(l.t0).Milliseconds()
 	l.mu.Unlock()
 
+	// The override only replaces the value; l.down itself stays read under
+	// the mutex, because the HTTP transport can still be in Read when the
+	// connection closes.
+	if l.downOverride != nil {
+		down = l.downOverride()
+	}
 	result := "ok"
-	if firstErr != nil {
+	switch {
+	case firstErr != nil:
 		result = "relay_error"
+	case l.clientGone != nil && l.clientGone():
+		result = "client_closed"
 	}
 	l.fields(accessLog.Info()).
 		Str("result", result).

@@ -124,29 +124,12 @@ func normalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
 
-// decideHost applies rules that need no DNS. CIDRs use the one prepared
-// tunnel-policy answer in matchCIDR.
+// decideHost applies rules that need no DNS. It is a thin call into
+// Classify with the request-name facts, not a second rule implementation:
+// internal callers and tests keep the legacy (Route, reason) contract.
 func (e *RuleEngine) decideHost(host string) (Route, string) {
-	host = normalizeHost(host)
-	// 1. RFC 1918 / loopback / link-local — always direct
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if e.isPrivate(ip) {
-			return RouteDirect, "private"
-		}
-		if reason := e.matchCIDR([]netip.Addr{ip}); reason != "" {
-			return RouteDirect, reason
-		}
-	}
-
-	// 2. Check direct rules
-	for _, r := range e.rules {
-		if r.matchesHost(host) {
-			return RouteDirect, "direct:" + r.raw
-		}
-	}
-
-	// 3. Fallback: tunnel
-	return RouteTunnel, "fallback"
+	d := e.Classify(DestinationFacts{Name: host, Source: NameRequest})
+	return d.Route, d.Reason
 }
 
 // matchCIDR reports the first ip: rule covering one of addrs. Every address is

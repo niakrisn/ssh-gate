@@ -45,6 +45,15 @@ const (
 // (https://host/dns-query, RFC 8484) through the SSH dialer. It protects the
 // way from the VPS to the DNS server too; otherwise it works like
 // SetTunnelDNS.
+func (e *RuleEngine) SetCacheTTLs(ttl, negativeTTL time.Duration) {
+	if ttl > 0 {
+		e.dns.ttl = ttl
+	}
+	if negativeTTL > 0 {
+		e.dns.negativeTTL = negativeTTL
+	}
+}
+
 func (e *RuleEngine) SetDOH(host string, d dialer) {
 	e.dns.dohHost = host
 	e.dns.dohClient = tunnelHTTPClient(e.dns.ctx, d, 0, nil)

@@ -1,0 +1,238 @@
+--- a/internal/ikev2/ike/session.go
++++ b/internal/ikev2/ike/session.go
+@@ -189,6 +189,11 @@
+ 
+ 	CreatedAt time.Time
+ 	lastSeen  time.Time
++	// A pending server-initiated liveness request retains its encoded packet
++	// so retransmissions use the same IKE message ID and ciphertext.
++	dpdPacket   []byte
++	dpdSent     time.Time
++	dpdAttempts int
+ }
+ 
+ func newIKESA() *IKESA {
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -351,6 +351,8 @@
+ 		if (sa.State == StateInitial || sa.State == StateSAInitDone || sa.State == StateIntermediate) && now.Sub(sa.CreatedAt) >= 2*time.Minute {
+ 			sa.State = StateClosed
+ 			s.deleteSA(sa)
++		} else if sa.State == StateEstablished {
++			s.probeIdlePeer(sa, now)
+ 		}
+ 		sa.mu.Unlock()
+ 	}
+@@ -360,6 +362,50 @@
+ 	s.mu.RLock()
+ 	defer s.mu.RUnlock()
+ 	return s.closing
++}
++
++// probeIdlePeer runs under sa.mu. Recent authenticated IKE or ESP traffic
++// proves liveness; otherwise an encrypted INFORMATIONAL probes the peer.
++func (s *Server) probeIdlePeer(sa *IKESA, now time.Time) {
++	last := sa.lastSeen
++	if traffic, ok := s.cfg.DataPath.(ChildTraffic); ok {
++		for _, child := range sa.Children {
++			if stats, ok := traffic.ChildTraffic(child.InboundSPI); ok && stats.LastSeen.After(last) {
++				last = stats.LastSeen
++			}
++		}
++	}
++	if len(sa.dpdPacket) != 0 && last.After(sa.dpdSent) {
++		// Authenticated traffic since the last probe proves the peer is alive.
++		// Keep the outstanding message ID but restart its retry budget.
++		sa.dpdAttempts = 0
++	}
++	if now.Sub(last) < 2*time.Minute || sa.RemoteAddr == nil {
++		return
++	}
++	if len(sa.dpdPacket) == 0 {
++		hdr := payload.Header{InitiatorSPI: sa.InitiatorSPI, ResponderSPI: sa.ResponderSPI, ExchangeType: payload.INFORMATIONAL, MessageID: sa.SendMsgID}
++		pkt, err := buildEncryptedMessage(hdr, sa.Suite, sa.Keys, sa.dirForOutbound(), payload.NoNextPayload, nil)
++		if err != nil {
++			s.log.Warnf("ikev2: build liveness request: %v", err)
++			return
++		}
++		sa.dpdPacket = pkt
++	} else if now.Sub(sa.dpdSent) < 5*time.Second {
++		return
++	} else if sa.dpdAttempts >= 3 {
++		sa.State = StateClosed
++		if s.cfg.DataPath != nil {
++			for _, child := range sa.Children {
++				s.cfg.DataPath.RemoveChild(sa, child)
++			}
++		}
++		s.deleteSA(sa)
++		return
++	}
++	s.send(sa.dpdPacket, sa.RemoteAddr, sa.OnPort4500)
++	sa.dpdSent = now
++	sa.dpdAttempts++
+ }
+ 
+ // Close stops the server.
+--- a/internal/ikev2/ike/secured.go
++++ b/internal/ikev2/ike/secured.go
+@@ -10,7 +10,8 @@
+ // IKE_SA_INIT).
+ func (s *Server) handleSecured(pkt []byte, hdr payload.Header, remote *net.UDPAddr, ex payload.ExchangeType, on4500 bool) {
+ 	if hdr.IsResponse() {
+-		return // pure responder
++		s.handleLivenessResponse(pkt, hdr, ex)
++		return
+ 	}
+ 	sa := s.lookupByRSPI(hdr.ResponderSPI)
+ 	if sa == nil {
+@@ -109,6 +110,38 @@
+ 	case payload.INFORMATIONAL:
+ 		s.handleInformational(sa, hdr, inners, remote)
+ 	}
++}
++
++// handleLivenessResponse accepts only the authenticated response for the
++// outstanding server-initiated INFORMATIONAL request.
++func (s *Server) handleLivenessResponse(pkt []byte, hdr payload.Header, ex payload.ExchangeType) {
++	if ex != payload.INFORMATIONAL {
++		return
++	}
++	sa := s.lookupByRSPI(hdr.ResponderSPI)
++	if sa == nil {
++		return
++	}
++	sa.mu.Lock()
++	defer sa.mu.Unlock()
++	if sa.State != StateEstablished || len(sa.dpdPacket) == 0 || hdr.InitiatorSPI != sa.InitiatorSPI || hdr.MessageID != sa.SendMsgID {
++		return
++	}
++	msg, err := payload.ParseMessage(pkt)
++	if err != nil {
++		return
++	}
++	sk := msg.Find(payload.TypeSK)
++	if sk == nil {
++		return
++	}
++	if _, _, err := decryptSK(pkt, hdr, *sk, sa.Suite, sa.Keys, sa.dirForInbound()); err != nil {
++		return
++	}
++	sa.touch()
++	sa.dpdPacket = nil
++	sa.dpdAttempts = 0
++	sa.SendMsgID++
+ }
+ 
+ // respondEncrypted builds and sends an encrypted response for the given
+--- /dev/null
++++ b/internal/ikev2/ike/server_dpd_test.go
+@@ -0,0 +1,108 @@
++package ike
++
++import (
++	"net"
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/internal/ikev2/payload"
++	"github.com/xen0bit/veepin/internal/vlog"
++)
++
++func startDPDFixture(t *testing.T) (*Server, *initiator, *IKESA, chan Assignment) {
++	t.Helper()
++	released := make(chan Assignment, 1)
++	p500 := freeUDPPort(t)
++	srv, err := NewServer(Config{ListenIP: "127.0.0.1", Port500: p500, Port4500: freeUDPPort(t), PSK: []byte("test-psk"), LocalID: FQDNIdentity("vpn.example"), Logger: vlog.Discard(), AssignAddr: func(AddressRequest) (Assignment, error) {
++		return Assignment{IP4: net.IPv4(10, 9, 9, 9), Netmask: net.IPv4(255, 255, 255, 0)}, nil
++	}, ReleaseAddr: func(a Assignment) { released <- a }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = srv.ListenAndServe() }()
++	t.Cleanup(func() { _ = srv.Close() })
++	it := gateInitiator(t, p500, []byte("test-psk"))
++	it.doSAInit()
++	it.doAuth()
++	srv.mu.RLock()
++	sa := srv.byRSPI[it.spiR]
++	srv.mu.RUnlock()
++	if sa == nil {
++		t.Fatal("authenticated SA missing")
++	}
++	sa.mu.Lock()
++	sa.lastSeen = time.Now().Add(-10 * time.Minute)
++	sa.mu.Unlock()
++	return srv, it, sa, released
++}
++
++func TestServerProbesIdleLivePeer(t *testing.T) {
++	srv, it, sa, released := startDPDFixture(t)
++	pkt := it.recv()
++	msg, err := payload.ParseMessage(pkt)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if msg.Header.ExchangeType != payload.INFORMATIONAL || msg.Header.IsResponse() {
++		t.Fatalf("not a liveness request: %+v", msg.Header)
++	}
++	first, body := it.openEnc(pkt)
++	if first != payload.NoNextPayload || len(body) != 0 {
++		t.Fatal("nonempty liveness probe")
++	}
++	hdr := payload.Header{InitiatorSPI: it.spiI, ResponderSPI: it.spiR, ExchangeType: payload.INFORMATIONAL, Flags: payload.FlagInitiator | payload.FlagResponse, MessageID: msg.Header.MessageID}
++	response, err := buildEncryptedMessage(hdr, it.suite, it.keys, dirInitiatorToResponder, payload.NoNextPayload, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	corrupt := append([]byte(nil), response...)
++	corrupt[len(corrupt)-1] ^= 0x80
++	it.send(corrupt)
++	time.Sleep(100 * time.Millisecond)
++	sa.mu.Lock()
++	falseAlive := time.Since(sa.lastSeen) < time.Minute
++	sa.mu.Unlock()
++	if falseAlive {
++		t.Fatal("unauthenticated liveness response was accepted")
++	}
++	it.send(response)
++	deadline := time.Now().Add(2 * time.Second)
++	for time.Now().Before(deadline) {
++		sa.mu.Lock()
++		seen := time.Since(sa.lastSeen) < time.Minute
++		sa.mu.Unlock()
++		if seen {
++			srv.mu.RLock()
++			present := srv.byRSPI[it.spiR] == sa
++			srv.mu.RUnlock()
++			if !present {
++				t.Fatal("live peer SA was removed")
++			}
++			select {
++			case <-released:
++				t.Fatal("live peer address released")
++			default:
++			}
++			return
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	t.Fatal("authenticated liveness response was not accepted")
++}
++
++func TestServerReclaimsDeadPeerAddress(t *testing.T) {
++	srv, it, _, released := startDPDFixture(t)
++	select {
++	case a := <-released:
++		if !a.IP4.Equal(net.IPv4(10, 9, 9, 9)) {
++			t.Fatalf("released wrong address: %v", a.IP4)
++		}
++	case <-time.After(22 * time.Second):
++		t.Fatal("dead peer address not released")
++	}
++	srv.mu.RLock()
++	defer srv.mu.RUnlock()
++	if srv.byRSPI[it.spiR] != nil {
++		t.Fatal("dead peer SA still present")
++	}
++}

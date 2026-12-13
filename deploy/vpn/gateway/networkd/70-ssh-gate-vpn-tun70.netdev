@@ -1,0 +1,20 @@
+# Persistent TUN for the ssh-gate VPN transport on the gateway side.
+#
+# Install as /etc/systemd/network/70-ssh-gate-vpn-tun70.netdev and restart
+# systemd-networkd. systemd-networkd creates the device when it starts, so no
+# udev rule, "ip link" script or extra unit has to create it, and systemd keeps
+# the device after the process using it exits. Checked with systemd 257.13 on
+# Debian 13: networkd sets the device persistent and applies User= to it.
+#
+# Create the account before networkd starts (see deploy/vpn/exit/README.md).
+# networkd resolves User= while creating the device and fails this netdev if the
+# name does not exist.
+[NetDev]
+Name=tun70
+Kind=tun
+
+# Grants the transport account access to the device. The ssh client runs without
+# CAP_NET_ADMIN and attaches to the device created here; only the owner of a
+# persistent device or root may attach to it.
+[Tun]
+User=ssh-gate-vpn

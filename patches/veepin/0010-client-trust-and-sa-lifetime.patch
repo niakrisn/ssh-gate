@@ -1,0 +1,236 @@
+--- a/internal/ikev2/ike/certauth.go
++++ b/internal/ikev2/ike/certauth.go
+@@ -412,6 +412,10 @@
+ // verifies the chain to a trusted root, and returns the leaf. roots must be
+ // non-nil (an empty pool trusts nothing, which fails closed).
+ func verifyPeerCertChain(leafDER []byte, intermediateDER [][]byte, roots *x509.CertPool) (*x509.Certificate, error) {
++	return verifyChainForUsage(leafDER, intermediateDER, roots, x509.ExtKeyUsageAny)
++}
++
++func verifyChainForUsage(leafDER []byte, intermediateDER [][]byte, roots *x509.CertPool, usage x509.ExtKeyUsage) (*x509.Certificate, error) {
+ 	leaf, err := x509.ParseCertificate(leafDER)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("ike: parse peer certificate: %w", err)
+@@ -425,9 +429,7 @@
+ 	if _, err := leaf.Verify(x509.VerifyOptions{
+ 		Roots:         roots,
+ 		Intermediates: inter,
+-		// IKEv2 peer certs may or may not carry an EKU; accept any so a plain
+-		// CA-issued leaf is not rejected for lacking id-kp-ipsecIKE.
+-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
++		KeyUsages:     []x509.ExtKeyUsage{usage},
+ 	}); err != nil {
+ 		return nil, fmt.Errorf("ike: peer certificate chain not trusted: %w", err)
+ 	}
+@@ -485,25 +487,6 @@
+ // oidIPsecIKE is id-kp-ipsecIKE (RFC 4945 §5.1.3.12).
+ var oidIPsecIKE = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 17}
+ 
+-// requireClientUsage refuses a certificate restricted to another role.
+-// A missing EKU, clientAuth, anyExtendedKeyUsage, or ipsecIKE is allowed.
+-func requireClientUsage(cert *x509.Certificate) error {
+-	if len(cert.ExtKeyUsage) == 0 && len(cert.UnknownExtKeyUsage) == 0 {
+-		return nil
+-	}
+-	for _, u := range cert.ExtKeyUsage {
+-		if u == x509.ExtKeyUsageClientAuth || u == x509.ExtKeyUsageAny {
+-			return nil
+-		}
+-	}
+-	for _, oid := range cert.UnknownExtKeyUsage {
+-		if oid.Equal(oidIPsecIKE) {
+-			return nil
+-		}
+-	}
+-	return errors.New("ike: client certificate's extended key usage does not permit client use")
+-}
+-
+ // requireServerUsage refuses a responder certificate whose extended key usage
+ // confines it to some other role -- typically a client certificate issued by
+ // the same CA. A certificate with no EKU extension, or one listing serverAuth,
+--- a/internal/ikev2/ike/ike_auth.go
++++ b/internal/ikev2/ike/ike_auth.go
+@@ -1,6 +1,7 @@
+ package ike
+ 
+ import (
++	"crypto/x509"
+ 	"encoding/binary"
+ 	"fmt"
+ 	"net"
+@@ -143,14 +144,9 @@
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+-	leaf, err := verifyPeerCertChain(leafDER, intermediates, s.cfg.ClientCAs)
++	leaf, err := verifyChainForUsage(leafDER, intermediates, s.cfg.ClientCAs, x509.ExtKeyUsageClientAuth)
+ 	if err != nil {
+ 		s.log.Warnf("ikev2: %s certificate chain rejected: %v", remote, err)
+-		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+-		return
+-	}
+-	if err := requireClientUsage(leaf); err != nil {
+-		s.log.Warnf("ikev2: %s client certificate usage rejected: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+@@ -433,6 +429,9 @@
+ 	}
+ 
+ 	sa.State = StateEstablished
++	s.mu.Lock()
++	delete(s.pending, sa)
++	s.mu.Unlock()
+ 	sa.RecvMsgID = hdr.MessageID + 1
+ 
+ 	if respChild != nil {
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -158,6 +158,7 @@
+ 	serverCred *certCredential
+ 
+ 	mu       sync.RWMutex
++	pending  map[*IKESA]struct{} // protected by mu, removed on authentication or deletion
+ 	byRSPI   map[uint64]*IKESA
+ 	byRemote map[string]*IKESA
+ 	closing  bool
+@@ -222,6 +223,7 @@
+ 		gate:       dataplane.NewGate(dataplane.AdmissionConfig{}),
+ 		cookies:    newCookieJar(),
+ 		serverCred: serverCred,
++		pending:    make(map[*IKESA]struct{}),
+ 		byRSPI:     make(map[uint64]*IKESA),
+ 		byRemote:   make(map[string]*IKESA),
+ 	}
+@@ -348,11 +350,18 @@
+ 	s.mu.RUnlock()
+ 	for _, sa := range sas {
+ 		sa.mu.Lock()
+-		if (sa.State == StateInitial || sa.State == StateSAInitDone || sa.State == StateIntermediate) && now.Sub(sa.CreatedAt) >= 2*time.Minute {
+-			sa.State = StateClosed
+-			s.deleteSA(sa)
+-		} else if sa.State == StateEstablished {
++		switch sa.State {
++		case StateEstablished:
+ 			s.probeIdlePeer(sa, now)
++		case StateInitial, StateSAInitDone, StateIntermediate, StateDeleting:
++			since := sa.CreatedAt
++			if sa.State == StateDeleting {
++				since = sa.retiredAt
++			}
++			if now.Sub(since) >= 2*time.Minute {
++				sa.State = StateClosed
++				s.deleteSA(sa)
++			}
+ 		}
+ 		sa.mu.Unlock()
+ 	}
+@@ -551,9 +560,10 @@
+ func (s *Server) storeInitialSA(sa *IKESA) bool {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	if s.closing || len(s.byRSPI) >= 4096 {
++	if s.closing || len(s.pending) >= 4096 {
+ 		return false
+ 	}
++	s.pending[sa] = struct{}{}
+ 	s.byRSPI[sa.ResponderSPI] = sa
+ 	if sa.RemoteAddr != nil {
+ 		s.byRemote[sa.RemoteAddr.String()] = sa
+@@ -568,6 +578,7 @@
+ 		return
+ 	}
+ 	delete(s.byRSPI, sa.ResponderSPI)
++	delete(s.pending, sa)
+ 	// Only drop the by-remote entry if it still points at this SA: an IKE SA
+ 	// rekey leaves the old and new SAs sharing one remote address, and the new
+ 	// SA has already claimed the slot, so deleting the retired old SA must not
+--- a/internal/ikev2/ike/session.go
++++ b/internal/ikev2/ike/session.go
+@@ -187,6 +187,7 @@
+ 
+ 	Children map[uint32]*ChildSA // keyed by inbound SPI
+ 
++	retiredAt time.Time
+ 	CreatedAt time.Time
+ 	lastSeen  time.Time
+ 	// A pending server-initiated liveness request retains its encoded packet
+--- a/internal/ikev2/ike/child_info.go
++++ b/internal/ikev2/ike/child_info.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"bytes"
+ 	"net"
++	"time"
+ 
+ 	"github.com/xen0bit/veepin/internal/ikev2/payload"
+ 	"github.com/xen0bit/veepin/internal/ikev2/transform"
+@@ -99,6 +100,7 @@
+ 	sa.ClientIP6 = nil
+ 	sa.assigned = Assignment{}
+ 	sa.State = StateDeleting
++	sa.retiredAt = time.Now()
+ 
+ 	// Response under the OLD SA: SA (accepted proposal carrying our new
+ 	// responder SPI), Nr, KEr.
+--- a/internal/ikev2/ike/halfopen_expiry_test.go
++++ b/internal/ikev2/ike/halfopen_expiry_test.go
+@@ -51,6 +51,7 @@
+ 		sa := newIKESA()
+ 		sa.ResponderSPI = i
+ 		srv.byRSPI[i] = sa
++		srv.pending[sa] = struct{}{}
+ 	}
+ 	srv.mu.Unlock()
+ 	it.send(it.saInitReq)
+--- /dev/null
++++ b/internal/ikev2/ike/client_policy_test.go
+@@ -0,0 +1,48 @@
++package ike
++
++import (
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"testing"
++	"time"
++)
++
++func TestIntermediateClientPolicy(t *testing.T) {
++	root := newTestCA(t)
++	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
++		mid := newTestCA(t)
++		mid.cert.Subject.CommonName = "intermediate"
++		mid.cert.RawSubject = nil
++		mid.cert.ExtKeyUsage = []x509.ExtKeyUsage{usage}
++		der, err := x509.CreateCertificate(rand.Reader, mid.cert, root.cert, mid.key.Public(), root.key)
++		if err != nil {
++			t.Fatal(err)
++		}
++		mid.cert, err = x509.ParseCertificate(der)
++		if err != nil {
++			t.Fatal(err)
++		}
++		cred := mid.issue(t, "client.example", ecKey(t, elliptic.P256()))
++		_, err = verifyChainForUsage(cred.chain[0], [][]byte{der}, root.pool, x509.ExtKeyUsageClientAuth)
++		if (err == nil) != (usage == x509.ExtKeyUsageClientAuth) {
++			t.Fatalf("usage %v: %v", usage, err)
++		}
++	}
++}
++func TestRetiredSAExpires(t *testing.T) {
++	s := &Server{byRSPI: make(map[uint64]*IKESA)}
++	sa := newIKESA()
++	sa.State = StateDeleting
++	sa.CreatedAt = time.Now().Add(-24 * time.Hour)
++	sa.retiredAt = time.Now()
++	s.storeSA(sa)
++	s.expireUnfinished(time.Now())
++	if s.lookupByRSPI(sa.ResponderSPI) == nil {
++		t.Fatal("retired too early")
++	}
++	s.expireUnfinished(time.Now().Add(3 * time.Minute))
++	if s.lookupByRSPI(sa.ResponderSPI) != nil {
++		t.Fatal("retired SA retained")
++	}
++}

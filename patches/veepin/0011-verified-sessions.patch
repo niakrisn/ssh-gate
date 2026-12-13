@@ -1,0 +1,2333 @@
+diff --git a/dataplane/batchconn.go b/dataplane/batchconn.go
+--- a/dataplane/batchconn.go
++++ b/dataplane/batchconn.go
+@@ -1,6 +1,7 @@
+ package dataplane
+ 
+ import (
++	"io"
+ 	"net"
+ 
+ 	xipv4 "golang.org/x/net/ipv4"
+@@ -49,7 +50,25 @@
+ 		msgs[i].Buffers = append(msgs[i].Buffers[:0], p)
+ 		msgs[i].Addr = to
+ 	}
+-	return b.pc.WriteBatch(msgs, 0)
++	return writeDatagrams(msgs, b.pc.WriteBatch)
++}
++
++// On platforms without sendmmsg, WriteBatch sends one message per call.
++func writeDatagrams(msgs []xipv4.Message, send func([]xipv4.Message, int) (int, error)) (int, error) {
++	sent := 0
++	for sent < len(msgs) {
++		n, err := send(msgs[sent:], 0)
++		if n > 0 {
++			sent += n
++		}
++		if err != nil {
++			return sent, err
++		}
++		if n <= 0 {
++			return sent, io.ErrNoProgress
++		}
++	}
++	return sent, nil
+ }
+ 
+ // ReadBatch receives up to len(bufs) datagrams, one per entry of bufs, with as
+diff --git a/dataplane/batchconn_test.go b/dataplane/batchconn_test.go
+--- a/dataplane/batchconn_test.go
++++ b/dataplane/batchconn_test.go
+@@ -1,10 +1,14 @@
+ package dataplane
+ 
+ import (
++	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"testing"
+ 	"time"
++
++	xipv4 "golang.org/x/net/ipv4"
+ )
+ 
+ // TestBatchConnRoundTrip proves WriteBatch actually puts the given datagrams on
+@@ -224,3 +228,33 @@
+ 		})
+ 	}
+ }
++
++func TestBatchConnShortWrite(t *testing.T) {
++	failed := errors.New("write failed")
++	for _, tc := range []struct {
++		name      string
++		n         int
++		err, want error
++	}{
++		{"no progress", 0, nil, io.ErrNoProgress},
++		{"partial failure", 1, failed, failed},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			msgs := make([]xipv4.Message, 4)
++			calls := 0
++			n, err := writeDatagrams(msgs, func(batch []xipv4.Message, _ int) (int, error) {
++				calls++
++				if calls == 1 {
++					return 2, nil
++				}
++				if calls != 2 || len(batch) != 2 || &batch[0] != &msgs[2] {
++					t.Fatal("sent a datagram twice or kept retrying")
++				}
++				return tc.n, tc.err
++			})
++			if n != 2+tc.n || !errors.Is(err, tc.want) {
++				t.Fatalf("sent %d: %v", n, err)
++			}
++		})
++	}
++}
+diff --git a/dataplane/pump.go b/dataplane/pump.go
+--- a/dataplane/pump.go
++++ b/dataplane/pump.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"encoding/binary"
++	"fmt"
+ 	"log/slog"
+ 	"net"
+ 	"net/netip"
+@@ -157,10 +158,13 @@
+ 
+ // Pump moves packets between a TUN device and a set of tunnels.
+ type Pump struct {
+-	tun   tunIO
+-	log   *vlog.Logger
+-	send  Sender
+-	demux Demux
++	tun          tunIO
++	log          *vlog.Logger
++	send         Sender
++	demux        Demux
++	readGuard    ReadGuard
++	emptyVersion uint64 // publication at the last confirmed empty TUN queue
++	finishRead   func() // owned by the single TUN reader
+ 
+ 	// batchSend, when set (SetBatchSender), flushes a burst of encapsulated
+ 	// packets bound for one peer in as few syscalls as the transport allows.
+@@ -706,26 +710,90 @@
+ 	return inner, true
+ }
+ 
++// ReadGuard protects a destination across a blocking TUN read and the
++// subsequent route lookup. AcquireRead returns nil to discard the packet,
++// or a function to call after processing the packet or GSO burst.
++type ReadGuard interface {
++	BeforeRead() uint64
++	AcquireRead(netip.Addr, uint64) func()
++}
++
++// SetReadGuard must be called before Run.
++func (p *Pump) SetReadGuard(guard ReadGuard) { p.readGuard = guard }
++
++func (p *Pump) readTUN(buf []byte, header int) (int, error) {
++	if p.readGuard == nil {
++		return p.tun.Read(buf)
++	}
++	// Both pump loops finish a whole frame synchronously before the next
++	// Read. An idle reader must never keep the preceding lease alive.
++	if p.finishRead != nil {
++		p.finishRead()
++		p.finishRead = nil
++	}
++	for {
++		// Take the version before probing. A publication racing the probe
++		// must never cover frames that were already queued. Keep this
++		// boundary across reads until the old backlog is fully drained.
++		before := p.readGuard.BeforeRead()
++		if before != p.emptyVersion {
++			q, ok := p.tun.(interface{ ReadQueueEmpty() (bool, error) })
++			// A plain device gives no evidence that the queue is empty.
++			// First assignments still work, reused addresses stay fenced.
++			if ok {
++				empty, err := q.ReadQueueEmpty()
++				if err != nil {
++					return 0, fmt.Errorf("TUN read queue: %w", err)
++				}
++				if empty {
++					p.emptyVersion = before
++				}
++			}
++		}
++		n, err := p.tun.Read(buf)
++		if err != nil {
++			return n, err
++		}
++		if n <= header {
++			p.drops[DropNotIP].Add(1)
++			continue
++		}
++		dst, ok := innerDest(buf[header:n])
++		if !ok {
++			p.drops[DropNotIP].Add(1)
++			continue
++		}
++		p.finishRead = p.readGuard.AcquireRead(dst, p.emptyVersion)
++		if p.finishRead != nil {
++			return n, nil
++		}
++		p.drops[DropNoRoute].Add(1)
++	}
++}
++
+ // Run reads packets from the TUN device, routes each to the tunnel whose client
+ // owns the destination address, encapsulates, and sends. It blocks until the
+ // TUN device is closed. On a GSO device (OpenTUNGSO) it runs the vnet-aware
+ // loop instead, which segments TCP super-frames and flushes them in batches.
+-func (p *Pump) Run() {
++func (p *Pump) Run() { _ = p.RunUntilError() }
++
++// RunUntilError reports the read error to a supervising server. A normal
++// shutdown initiated by Pump.Close is successful.
++func (p *Pump) RunUntilError() error {
+ 	if p.vnet {
+-		p.runVnet()
+-		return
++		return p.runVnet()
+ 	}
+ 	buf := make([]byte, 65535)
+ 	for {
+-		n, err := p.tun.Read(buf)
++		n, err := p.readTUN(buf, 0)
+ 		if err != nil {
+ 			if p.closing.Load() {
+-				return
++				return nil
+ 			}
+ 			if p.log != nil {
+ 				p.log.Warnf("dataplane: TUN read error: %v", err)
+ 			}
+-			return
++			return err
+ 		}
+ 		pkt := buf[:n]
+ 		p.routeOutbound(pkt)
+diff --git a/dataplane/pump_gso_linux.go b/dataplane/pump_gso_linux.go
+--- a/dataplane/pump_gso_linux.go
++++ b/dataplane/pump_gso_linux.go
+@@ -13,20 +13,20 @@
+ // one UDP syscall, instead of N reads and N sends.
+ 
+ // runVnet is Run for a GSO device. It blocks until the TUN is closed.
+-func (p *Pump) runVnet() {
++func (p *Pump) runVnet() error {
+ 	buf := make([]byte, virtioNetHdrLen+65535)
+ 	var segs [][]byte             // segment scratch, reused across super-frames
+ 	outs := make([][]byte, 0, 64) // encapsulated burst awaiting flush
+ 	for {
+-		n, err := p.tun.Read(buf)
++		n, err := p.readTUN(buf, virtioNetHdrLen)
+ 		if err != nil {
+ 			if p.closing.Load() {
+-				return
++				return nil
+ 			}
+ 			if p.log != nil {
+ 				p.log.Warnf("dataplane: TUN read error: %v", err)
+ 			}
+-			return
++			return err
+ 		}
+ 		if n < virtioNetHdrLen {
+ 			continue
+diff --git a/dataplane/pump_gso_other.go b/dataplane/pump_gso_other.go
+--- a/dataplane/pump_gso_other.go
++++ b/dataplane/pump_gso_other.go
+@@ -4,4 +4,4 @@
+ 
+ // runVnet never runs off Linux: only the Linux TUN can be opened in vnet mode,
+ // so NewPump never sets p.vnet elsewhere. The stub keeps Pump portable.
+-func (p *Pump) runVnet() {}
++func (p *Pump) runVnet() error { return nil }
+diff --git a/dataplane/tun_queue_unix.go b/dataplane/tun_queue_unix.go
+new file mode 100644
+--- /dev/null
++++ b/dataplane/tun_queue_unix.go
+@@ -0,0 +1,34 @@
++//go:build linux || darwin
++
++package dataplane
++
++import (
++	"fmt"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// ReadQueueEmpty checks for queued frames without consuming one or waiting
++// for traffic. Hold the descriptor guard for the same reason as in Read.
++func (t *TUN) ReadQueueEmpty() (bool, error) {
++	t.mu.RLock()
++	defer t.mu.RUnlock()
++	fds := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}}
++	for {
++		if t.closed.Load() {
++			return false, os.ErrClosed
++		}
++		n, err := unix.Poll(fds, 0)
++		if err == unix.EINTR {
++			continue
++		}
++		if err != nil {
++			return false, err
++		}
++		if flags := fds[0].Revents; flags&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
++			return false, fmt.Errorf("TUN poll returned flags %#x", flags)
++		}
++		return n == 0, nil
++	}
++}
+diff --git a/dataplane/tun_queue_unix_test.go b/dataplane/tun_queue_unix_test.go
+new file mode 100644
+--- /dev/null
++++ b/dataplane/tun_queue_unix_test.go
+@@ -0,0 +1,40 @@
++//go:build linux || darwin
++
++package dataplane
++
++import (
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestTUNReadQueueEmpty(t *testing.T) {
++	var fds [2]int
++	if err := unix.Pipe(fds[:]); err != nil {
++		t.Fatal(err)
++	}
++	defer unix.Close(fds[0])
++	defer unix.Close(fds[1])
++	dev := &TUN{fd: fds[0]}
++	check := func(want bool) {
++		t.Helper()
++		if got, err := dev.ReadQueueEmpty(); err != nil || got != want {
++			t.Fatalf("ReadQueueEmpty returned %v, %v, want %v", got, err, want)
++		}
++	}
++	check(true)
++	if _, err := unix.Write(fds[1], []byte{1, 2}); err != nil {
++		t.Fatal(err)
++	}
++	for range 2 {
++		check(false)
++		if _, err := unix.Read(fds[0], make([]byte, 1)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check(true)
++	dev.closed.Store(true)
++	if _, err := dev.ReadQueueEmpty(); err == nil {
++		t.Fatal("checked a closed device")
++	}
++}
+diff --git a/ikev2/address_release.go b/ikev2/address_release.go
+--- a/ikev2/address_release.go
++++ b/ikev2/address_release.go
+@@ -6,6 +6,8 @@
+ 	"net/netip"
+ 	"sync"
+ 	"time"
++
++	"github.com/xen0bit/veepin/internal/ikev2/ike"
+ )
+ 
+ // addressNotifier dispatches lease events to the caller-supplied
+@@ -83,3 +85,16 @@
+ 		}
+ 	}()
+ }
++
++// VerifiedSessions receives the authenticated leaf and a nonzero assignment
++// number unique for the lifetime of this server. IKE and Child rekeys keep
++// the number. Even a failed Assign gets a matching Release, retried until
++// acknowledged before the address can be reused.
++type VerifiedSessions = ike.VerifiedSessions
++
++// Disconnect stops one assignment. Repeated calls share the same teardown.
++// Context cancellation stops waiting, but the address stays reserved until
++// Release succeeds. A completed or unknown assignment is a no-op.
++func (s *Server) Disconnect(ctx context.Context, id uint64) error {
++	return s.ike.Disconnect(ctx, id)
++}
+diff --git a/ikev2/server.go b/ikev2/server.go
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -3,13 +3,16 @@
+ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"net"
+ 	"net/netip"
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -53,6 +56,12 @@
+ 	Release(ip netip.Addr, id uint64) error
+ }
+ 
++// Device is the TUN interface used by the responder. Close must unblock I/O.
++type Device interface {
++	io.ReadWriteCloser
++	Name() string
++}
++
+ // ServerConfig configures an IKEv2 responder and its userspace data path.
+ type ServerConfig struct {
+ 	// ListenIP is the local IP to bind the IKE sockets on (default 0.0.0.0).
+@@ -81,6 +90,9 @@
+ 	// AddressLifecycle for the IPv4-only scope). When nil the server manages
+ 	// its pools alone, as before.
+ 	AddressLifecycle AddressLifecycle
++	// VerifiedSessions requires mutual certificate authentication and an
++	// acknowledged IPv4 assignment. It replaces AddressLifecycle when enabled.
++	VerifiedSessions VerifiedSessions
+ 	// Pool6 is the internal IPv6 address pool (default fd00:10:10::/64). When set,
+ 	// clients are assigned an IPv6 address as well (dual-stack) via config mode.
+ 	Pool6 string
+@@ -92,7 +104,7 @@
+ 	// TUNName is the desired TUN interface name; empty lets the kernel pick.
+ 	TUNName string
+ 	// TUN, when provided, transfers to the server only after successful construction.
+-	TUN *dataplane.TUN
++	TUN Device
+ 
+ 	// EAPUsers is a path to a username:password file. When set, clients may
+ 	// authenticate with EAP-MSCHAPv2 instead of the PSK; the server still
+@@ -162,7 +174,7 @@
+ type Server struct {
+ 	ike   *ike.Server
+ 	pump  *dataplane.Pump
+-	tun   *dataplane.TUN
++	tun   Device
+ 	pool  *dataplane.AddrPool
+ 	pool6 *dataplane.AddrPool6 // always set: Pool6 defaults, so every server is dual-stack
+ 
+@@ -170,15 +182,20 @@
+ 	gateway6      netip.Addr
+ 	addressEvents *addressNotifier
+ 	closing       atomic.Bool
++	closeTUN      sync.Once
++	tunErr        error
+ }
+ 
+ // NewServer builds a server from cfg: it opens the TUN device, creates the
+-// address pool, and wires the ESP data path to the IKE layer. It does not bind
+-// the sockets until ListenAndServe.
++// address pool, binds the sockets and wires the ESP data path to the IKE layer.
+ //
+ // Opening a TUN device requires CAP_NET_ADMIN.
+ func NewServer(cfg ServerConfig) (*Server, error) {
+ 	switch {
++	case cfg.VerifiedSessions != nil && cfg.AddressLifecycle != nil:
++		return nil, fmt.Errorf("ikev2: VerifiedSessions and AddressLifecycle are mutually exclusive")
++	case cfg.VerifiedSessions != nil && (cfg.CertFile == "" || cfg.ClientCAFile == ""):
++		return nil, fmt.Errorf("ikev2: VerifiedSessions requires CertFile and ClientCAFile")
+ 	case cfg.PSK == "" && cfg.CertFile == "":
+ 		return nil, fmt.Errorf("ikev2: a PSK or certificate is required")
+ 	case cfg.LocalID == "":
+@@ -246,15 +263,25 @@
+ 
+ 	// GSO: the kernel may hand the pump TCP super-frames to segment and batch
+ 	// (doc/scaling-the-data-path.md); falls back to a plain TUN transparently.
++	// Existing callers may supply a typed nil through the old *TUN field.
++	if native, ok := cfg.TUN.(*dataplane.TUN); ok && native == nil {
++		cfg.TUN = nil
++	}
+ 	tun := cfg.TUN
+ 	if tun != nil && cfg.TUNName != "" && tun.Name() != cfg.TUNName {
+ 		return nil, fmt.Errorf("ikev2: supplied TUN name does not match configuration")
+ 	}
+ 	if tun == nil {
+ 		tun, err = dataplane.OpenTUNGSO(cfg.TUNName)
+-		if err != nil { return nil, fmt.Errorf("ikev2: open TUN: %w", err) }
+-	}
+-	closeOnError := func() { if cfg.TUN == nil { _ = tun.Close() } }
++		if err != nil {
++			return nil, fmt.Errorf("ikev2: open TUN: %w", err)
++		}
++	}
++	closeOnError := func() {
++		if cfg.TUN == nil {
++			_ = tun.Close()
++		}
++	}
+ 
+ 	var events *addressNotifier
+ 	if cfg.AddressLifecycle != nil {
+@@ -288,6 +315,7 @@
+ 		PublicIP:               cfg.PublicIP,
+ 		ServerCert:             serverCert,
+ 		ClientCAs:              clientCAs,
++		VerifiedSessions:       cfg.VerifiedSessions,
+ 		IPTFS:                  cfg.IPTFS,
+ 		RequirePostQuantum:     cfg.PostQuantumOnly,
+ 		RequirePostQuantumAuth: cfg.PostQuantumOnly,
+@@ -348,6 +376,9 @@
+ 	// The pump sends through the server's own NAT-T socket, and the server
+ 	// hands it inbound ESP — hence SetDataPath after both exist.
+ 	pump := dataplane.NewPump(tun, srv.SendESP, dataplane.SPIDemux, logger.Slog())
++	if cfg.VerifiedSessions != nil {
++		pump.SetReadGuard(srv)
++	}
+ 	pump.SetBatchSender(srv.SendESPBatch)
+ 	if cfg.Shape > 0 {
+ 		pump.SetShaper(dataplane.NewShaper(dataplane.ShapeConfig{Bytes: cfg.Shape}))
+@@ -398,26 +429,40 @@
+ // silently stops configuring v6.
+ var _ client.DualStackServer = (*Server)(nil)
+ 
+-// ListenAndServe starts the data path and serves IKE until Close.
++// ListenAndServe joins both I/O loops. It reports an early failure before
++// lease drainage so the owner can cancel outstanding work and call Close.
+ func (s *Server) ListenAndServe() error {
+-	pumpDone := make(chan struct{})
+-	go func() {
+-		s.pump.Run()
+-		close(pumpDone)
+-	}()
++	pumpDone := make(chan error, 1)
++	go func() { pumpDone <- s.pump.RunUntilError() }()
+ 	ikeDone := make(chan error, 1)
+-	go func() { ikeDone <- s.ike.ListenAndServe() }()
++	go func() { ikeDone <- s.ike.Serve(s.stopPump) }()
++	var ikeErr, pumpErr error
+ 	select {
+-	case err := <-ikeDone:
+-		return err
+-	case <-pumpDone:
+-		_ = s.ike.Close()
+-		<-ikeDone
+-		if s.closing.Load() {
+-			return nil
+-		}
+-		return fmt.Errorf("ikev2: TUN packet pump stopped unexpectedly")
+-	}
++	case ikeErr = <-ikeDone:
++		s.ike.StopAccept()
++		s.stopPump()
++		pumpErr = <-pumpDone
++	case pumpErr = <-pumpDone:
++		s.ike.StopAccept()
++		s.stopPump()
++		ikeErr = <-ikeDone
++	}
++	if ikeErr != nil {
++		return ikeErr
++	}
++	if pumpErr != nil {
++		return fmt.Errorf("ikev2: TUN packet pump: %w", pumpErr)
++	}
++	if !s.closing.Load() {
++		return fmt.Errorf("ikev2: server stopped unexpectedly")
++	}
++	return nil
++}
++
++// Interrupt a blocked TUN read or write before waiting for a peer or lease.
++func (s *Server) stopPump() {
++	s.pump.Close()
++	s.Abandon()
+ }
+ 
+ // Close stops the data path and releases the TUN device and sockets.
+@@ -426,10 +471,8 @@
+ 	if s.addressEvents != nil {
+ 		s.addressEvents.stop()
+ 	}
+-	s.pump.Close()
+-	err := s.ike.Close()
+-	s.tun.Close()
+-	return err
++	s.stopPump()
++	return errors.Join(s.ike.Close(), s.tunErr)
+ }
+ 
+ // Abandon implements client.AbandonableServer. It closes the TUN directly, so
+@@ -437,11 +480,12 @@
+ // even though Close never returned. See client.AbandonableServer for why this
+ // is not simply Close.
+ //
+-// The TUN is set in NewServer and never reassigned, so this reads it without
+-// the lock Close takes -- deliberately, because a wedged Close may be holding
+-// that lock, and waiting on it here would reproduce the very stall this is the
+-// escape from.
+-func (s *Server) Abandon() { s.tun.Close() }
++// A failed pump and a concurrent shutdown can both arrive here.
++func (s *Server) Abandon() {
++	if s.tun != nil {
++		s.closeTUN.Do(func() { s.tunErr = s.tun.Close() })
++	}
++}
+ 
+ // Server implements client.AbandonableServer, so the supervisor can take its
+ // descriptors back when Close overruns. Asserted here because the interface is
+diff --git a/ikev2/verified_sessions_test.go b/ikev2/verified_sessions_test.go
+new file mode 100644
+--- /dev/null
++++ b/ikev2/verified_sessions_test.go
+@@ -0,0 +1,892 @@
++package ikev2
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"errors"
++	"io"
++	"math/big"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/dataplane"
++	"github.com/xen0bit/veepin/internal/ikev2/ike"
++	"github.com/xen0bit/veepin/internal/vlog"
++)
++
++type verifiedTUN struct {
++	*io.PipeReader
++	queue   chan []byte
++	reading chan struct{}
++	resume  chan struct{}
++	writing chan struct{}
++	closed  chan struct{}
++}
++
++func (verifiedTUN) Name() string { return "test0" }
++
++func (d verifiedTUN) ReadQueueEmpty() (bool, error) { return len(d.queue) == 0, nil }
++
++func (d verifiedTUN) Read(buf []byte) (int, error) {
++	if d.reading != nil {
++		select {
++		case d.reading <- struct{}{}:
++		case <-d.closed:
++			return 0, io.ErrClosedPipe
++		}
++	}
++	var n int
++	var err error
++	if d.queue == nil {
++		n, err = d.PipeReader.Read(buf)
++	} else {
++		select {
++		case pkt := <-d.queue:
++			n = copy(buf, pkt)
++		case <-d.closed:
++			return 0, io.ErrClosedPipe
++		}
++	}
++	if d.resume != nil && err == nil {
++		select {
++		case <-d.resume:
++		case <-d.closed:
++			return 0, io.ErrClosedPipe
++		}
++	}
++	return n, err
++}
++
++func (d verifiedTUN) Write(b []byte) (int, error) {
++	if d.writing != nil {
++		close(d.writing)
++		<-d.closed
++		return 0, io.ErrClosedPipe
++	}
++	return len(b), nil
++}
++
++func (d verifiedTUN) Close() error {
++	close(d.closed)
++	return d.PipeReader.Close()
++}
++
++type verifiedEvent struct {
++	ip netip.Addr
++	id uint64
++}
++
++type verifiedHooks struct {
++	serveDone chan error
++	plain     bool
++	queue     chan []byte
++	reading   chan struct{}
++	resume    chan struct{}
++	feed      *io.PipeWriter
++	writing   chan struct{}
++	leaves    chan *x509.Certificate
++	assigned  chan verifiedEvent
++	released  chan verifiedEvent
++	onAssign  func() error
++	onRelease func() error
++}
++
++func (h *verifiedHooks) Assign(leaf *x509.Certificate, ip netip.Addr, id uint64) error {
++	if !ip.Is4() || id == 0 || leaf == nil || leaf.IsCA || len(leaf.DNSNames) != 1 {
++		return errors.New("invalid assignment")
++	}
++	h.leaves <- leaf
++	h.assigned <- verifiedEvent{ip, id}
++	if h.onAssign != nil {
++		return h.onAssign()
++	}
++	return nil
++}
++
++func (h *verifiedHooks) Release(_ context.Context, ip netip.Addr, id uint64) error {
++	h.released <- verifiedEvent{ip, id}
++	if h.onRelease != nil {
++		return h.onRelease()
++	}
++	return nil
++}
++
++func verifiedNext[T any](t *testing.T, events <-chan T) T {
++	t.Helper()
++	select {
++	case event := <-events:
++		return event
++	case <-time.After(4 * time.Second):
++		t.Fatal("timed out waiting for session event")
++		var zero T
++		return zero
++	}
++}
++
++func verifiedServer(t *testing.T, hooks *verifiedHooks, pool string) (*Server, func(string, string) *ike.Client) {
++	t.Helper()
++	hooks.leaves = make(chan *x509.Certificate, 8)
++	hooks.assigned = make(chan verifiedEvent, 8)
++	hooks.released = make(chan verifiedEvent, 8)
++	var ca *tls.Certificate
++	var serial int64
++	issue := func(name string, usage x509.ExtKeyUsage) *tls.Certificate {
++		t.Helper()
++		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++		if err != nil {
++			t.Fatal(err)
++		}
++		serial++
++		template := &x509.Certificate{
++			SerialNumber: big.NewInt(serial), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
++			DNSNames: []string{name}, ExtKeyUsage: []x509.ExtKeyUsage{usage},
++		}
++		parent, signer := template, key
++		if ca == nil {
++			template.IsCA = true
++			template.KeyUsage |= x509.KeyUsageCertSign
++		} else {
++			parent, signer = ca.Leaf, ca.PrivateKey.(*ecdsa.PrivateKey)
++		}
++		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
++		if err != nil {
++			t.Fatal(err)
++		}
++		leaf, err := x509.ParseCertificate(der)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
++	}
++	ca = issue("ca.example", x509.ExtKeyUsageAny)
++	roots := x509.NewCertPool()
++	roots.AddCert(ca.Leaf)
++	server := issue("vpn.example", x509.ExtKeyUsageServerAuth)
++	key, err := x509.MarshalPKCS8PrivateKey(server.PrivateKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dir := t.TempDir()
++	write := func(name, kind string, data []byte) string {
++		t.Helper()
++		path := filepath.Join(dir, name)
++		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
++			t.Fatal(err)
++		}
++		return path
++	}
++	reader, writer := io.Pipe()
++	hooks.feed = writer
++	t.Cleanup(func() { writer.Close() })
++	cfg := ServerConfig{
++		ListenIP: "127.0.0.1", Port500: testUDPPort(t), Port4500: testUDPPort(t),
++		LocalID: "vpn.example", Pool: pool, TUN: verifiedTUN{reader, hooks.queue, hooks.reading, hooks.resume, hooks.writing, make(chan struct{})}, DisableIPv6: true, VerifiedSessions: hooks,
++		CertFile:     write("server.crt", "CERTIFICATE", server.Leaf.Raw),
++		KeyFile:      write("server.key", "PRIVATE KEY", key),
++		ClientCAFile: write("ca.crt", "CERTIFICATE", ca.Leaf.Raw),
++	}
++	if hooks.plain {
++		cfg.TUN = struct{ Device }{cfg.TUN}
++	}
++	srv, err := NewServer(cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := hooks.serveDone
++	if done == nil {
++		done = make(chan error, 1)
++	}
++	go func() { done <- srv.ListenAndServe() }()
++	t.Cleanup(func() {
++		if err := srv.Close(); err != nil {
++			t.Error(err)
++		}
++		if hooks.serveDone == nil {
++			if err := verifiedNext(t, done); err != nil {
++				t.Error(err)
++			}
++		}
++	})
++	return srv, func(name, id string) *ike.Client {
++		cert := issue(name, x509.ExtKeyUsageClientAuth)
++		remote := ike.FQDNIdentity(cfg.LocalID)
++		c := ike.NewClient(ike.ClientConfig{
++			ServerHost: cfg.ListenIP, ServerPort: cfg.Port500, NATTPort: cfg.Port4500,
++			ClientCert: cert, CARoots: roots, LocalID: ike.FQDNIdentity(id), RemoteID: &remote,
++			Logger: vlog.Discard(),
++		})
++		t.Cleanup(func() { c.Close() })
++		return c
++	}
++}
++
++func TestVerifiedSessions(t *testing.T) {
++	h := &verifiedHooks{}
++	s, client := verifiedServer(t, h, "10.8.0.0/29")
++	first := client("one.example", "one.example")
++	second := client("two.example", "two.example")
++	if _, err := first.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	one := verifiedNext(t, h.assigned)
++	if _, err := second.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	two := verifiedNext(t, h.assigned)
++	if verifiedNext(t, h.leaves).DNSNames[0] != "one.example" || verifiedNext(t, h.leaves).DNSNames[0] != "two.example" {
++		t.Fatal("wrong client leaf")
++	}
++	if one.id == two.id || one.ip == two.ip {
++		t.Fatal("duplicate assignment")
++	}
++
++	first.Attach()
++	go func() {
++		for {
++			buf := make([]byte, 65535)
++			n, err := first.DataConn().Read(buf)
++			if err != nil {
++				return
++			}
++			if n > 4 && bytes.Equal(buf[:4], []byte{0, 0, 0, 0}) {
++				first.Deliver(buf[4:n])
++			}
++		}
++	}()
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	if err := first.RekeyIKE(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := first.RekeyChild(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if len(s.Peers()) != 3 || len(h.assigned) != 0 || len(h.released) != 0 {
++		t.Fatal("rekey lost or replaced a lease")
++	}
++	for range 2 {
++		if err := s.Disconnect(ctx, one.id); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var firstChildren, secondChildren int
++	for _, peer := range s.Peers() {
++		switch peer.Address {
++		case one.ip.String():
++			firstChildren++
++		case two.ip.String():
++			secondChildren++
++		}
++	}
++	releases := len(h.released)
++	if firstChildren != 0 || secondChildren != 1 || releases != 1 {
++		t.Fatal("isolation")
++	}
++	if got := verifiedNext(t, h.released); got != one {
++		t.Fatal(got)
++	}
++	if err := s.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if got := verifiedNext(t, h.released); got != two {
++		t.Fatal(got)
++	}
++}
++
++func TestVerifiedSessionsRefusal(t *testing.T) {
++	h := &verifiedHooks{onAssign: func() error { return errors.New("refused") }}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	if _, err := client("one.example", "other.example").Connect(); err == nil || len(h.assigned) != 0 {
++		t.Fatal("unverified identity reached Assign")
++	}
++	if _, err := client("one.example", "one.example").Connect(); err == nil || len(s.Peers()) != 0 {
++		t.Fatal("unconfirmed assignment established a session")
++	}
++	if verifiedNext(t, h.released) != verifiedNext(t, h.assigned) {
++		t.Fatal("rollback")
++	}
++}
++
++func TestVerifiedSessionsRevokeDuringAssign(t *testing.T) {
++	wait := make(chan struct{})
++	resume := sync.OnceFunc(func() { close(wait) })
++	h := &verifiedHooks{onAssign: func() error { <-wait; return nil }}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	defer resume()
++	c := client("one.example", "one.example")
++	done := make(chan error, 1)
++	go func() { _, err := c.Connect(); done <- err }()
++	one := verifiedNext(t, h.assigned)
++	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
++	defer cancel()
++	if err := s.Disconnect(ctx, one.id); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatal("disconnect did not wait for registration", err)
++	}
++	if len(h.released) != 0 {
++		t.Fatal("release before Assign returned")
++	}
++	resume()
++	if err := verifiedNext(t, done); err == nil {
++		t.Fatal("revoked session accepted")
++	}
++	if got := verifiedNext(t, h.released); got != one || len(s.Peers()) != 0 {
++		t.Fatal(got)
++	}
++}
++
++func TestVerifiedSessionsRelease(t *testing.T) {
++	wait := make(chan struct{})
++	resume := sync.OnceFunc(func() { close(wait) })
++	h := &verifiedHooks{onRelease: func() error { <-wait; return nil }}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	defer resume()
++	if _, err := client("one.example", "one.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	one := verifiedNext(t, h.assigned)
++	done := make(chan error, 2)
++	for range 2 {
++		go func() { done <- s.Disconnect(t.Context(), one.id) }()
++	}
++	if got := verifiedNext(t, h.released); got != one {
++		t.Fatal(got)
++	}
++	if len(s.Peers()) != 0 {
++		t.Fatal("release before child removal")
++	}
++	if _, err := client("two.example", "two.example").Connect(); err == nil {
++		t.Fatal("early reuse")
++	}
++	if len(done) != 0 {
++		t.Fatal("early disconnect")
++	}
++	resume()
++	for range 2 {
++		if err := verifiedNext(t, done); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := client("two.example", "two.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	two := verifiedNext(t, h.assigned)
++	if two.ip != one.ip || two.id <= one.id || len(h.released) != 0 {
++		t.Fatal(two)
++	}
++	if err := s.Disconnect(t.Context(), one.id); err != nil || len(s.Peers()) != 1 {
++		t.Fatal("late disconnect")
++	}
++}
++
++func waitForBlockedWrite(t *testing.T, h *verifiedHooks, client *ike.Client, result *ike.ClientResult) {
++	t.Helper()
++	tunnel, err := result.BuildTunnel()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1}
++	copy(ip[12:16], result.AssignedIP.To4())
++	packet, err := tunnel.Encapsulate(ip)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := client.DataConn().Write(packet); err != nil {
++		t.Fatal(err)
++	}
++	verifiedNext(t, h.writing)
++}
++
++func TestVerifiedSessionsClose(t *testing.T) {
++	wait := make(chan struct{})
++	resume := sync.OnceFunc(func() { close(wait) })
++	defer resume()
++	retry := true
++	h := &verifiedHooks{writing: make(chan struct{}), onRelease: func() error {
++		if retry {
++			retry = false
++			return errors.New("retry")
++		}
++		<-wait
++		return nil
++	}}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	c := client("one.example", "one.example")
++	result, err := c.Connect()
++	if err != nil {
++		t.Fatal(err)
++	}
++	one := verifiedNext(t, h.assigned)
++	waitForBlockedWrite(t, h, c, result)
++
++	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
++	defer cancel()
++	if err := s.Disconnect(ctx, one.id); !errors.Is(err, context.DeadlineExceeded) || len(h.released) != 0 {
++		t.Fatal("released while ESP was being written", err)
++	}
++
++	// Close must unblock the TUN write, then join the disconnect and wait
++	// through a failed release for a successful acknowledgement.
++	done := make(chan error, 2)
++	go func() { done <- s.Close() }()
++	go func() { done <- s.Disconnect(t.Context(), one.id) }()
++	for range 2 {
++		if got := verifiedNext(t, h.released); got != one {
++			t.Fatal(got)
++		}
++	}
++	if len(done) != 0 {
++		t.Fatal("returned before release acknowledgement")
++	}
++	resume()
++	for range 2 {
++		if err := verifiedNext(t, done); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestVerifiedSessionsIndependentDrain(t *testing.T) {
++	h := &verifiedHooks{writing: make(chan struct{}), reading: make(chan struct{})}
++	s, client := verifiedServer(t, h, "10.8.0.0/29")
++	verifiedNext(t, h.reading)
++	a := client("a.example", "a.example")
++	result, err := a.Connect()
++	if err != nil {
++		t.Fatal(err)
++	}
++	one := verifiedNext(t, h.assigned)
++	if _, err := client("b.example", "b.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	two := verifiedNext(t, h.assigned)
++	if _, err := client("c.example", "c.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	three := verifiedNext(t, h.assigned)
++	waitForBlockedWrite(t, h, a, result)
++
++	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
++	defer cancel()
++	if err := s.Disconnect(ctx, two.id); err != nil {
++		t.Fatal("blocked write by A delayed disconnect of B", err)
++	}
++	if got := verifiedNext(t, h.released); got != two {
++		t.Fatal(got)
++	}
++
++	// A's own drain stays blocked after its caller stops waiting.
++	stopped, stop := context.WithCancel(ctx)
++	stop()
++	if err := s.Disconnect(stopped, one.id); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0}
++	copy(ip[16:], three.ip.AsSlice())
++	if _, err := h.feed.Write(ip); err != nil {
++		t.Fatal(err)
++	}
++	verifiedNext(t, h.reading)
++	for _, p := range s.Peers() {
++		if p.Address == three.ip.String() && p.TxPackets == 1 {
++			return
++		}
++	}
++	t.Fatal("blocked drain of A prevented traffic to C")
++}
++
++func TestVerifiedSessionsReadOwnership(t *testing.T) {
++	h := &verifiedHooks{reading: make(chan struct{}), resume: make(chan struct{}, 1)}
++	s, client := verifiedServer(t, h, "10.8.0.0/29")
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	// At the start of this read neither address has an owner.
++	verifiedNext(t, h.reading)
++	connect := func(name string) verifiedEvent {
++		t.Helper()
++		if _, err := client(name, name).Connect(); err != nil {
++			t.Fatal(err)
++		}
++		lease := verifiedNext(t, h.assigned)
++		_ = s.Peers() // wait for the Child SA to be installed
++		return lease
++	}
++	feed := func(dst netip.Addr) {
++		t.Helper()
++		ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0}
++		copy(ip[16:], dst.AsSlice())
++		if _, err := h.feed.Write(ip); err != nil {
++			t.Fatal(err)
++		}
++	}
++	finish := func() {
++		h.resume <- struct{}{}
++		verifiedNext(t, h.reading) // the whole previous packet has been routed
++	}
++	packets := func(dst netip.Addr) uint64 {
++		t.Helper()
++		for _, p := range s.Peers() {
++			if p.Address == dst.String() {
++				return p.TxPackets
++			}
++		}
++		t.Fatal("no route", dst)
++		return 0
++	}
++	a := connect("a.example")
++	b := connect("b.example")
++	feed(a.ip)
++	finish()
++	if packets(a.ip) != 1 {
++		t.Fatal("lost the first packet of a new address")
++	}
++
++	feed(a.ip) // Read copied A's packet but has not returned yet.
++	if err := s.Disconnect(ctx, a.id); err != nil {
++		t.Fatal(err)
++	}
++	c := connect("c.example")
++	if c.ip != a.ip {
++		t.Fatal("address was not reused")
++	}
++	finish()
++	if packets(c.ip) != 0 {
++		t.Fatal("old TUN packet reached the new owner")
++	}
++
++	feed(b.ip)
++	if err := s.Disconnect(ctx, c.id); err != nil {
++		t.Fatal(err)
++	}
++	d := connect("d.example")
++	finish()
++	if d.ip != a.ip || packets(b.ip) != 1 {
++		t.Fatal("unrelated address change lost a packet")
++	}
++}
++
++func TestVerifiedSessionsReadDuringAssign(t *testing.T) {
++	allow := make(chan struct{})
++	confirm := sync.OnceFunc(func() { close(allow) })
++	defer confirm()
++	first := true
++	h := &verifiedHooks{reading: make(chan struct{}), resume: make(chan struct{}, 1), onAssign: func() error {
++		if first {
++			first = false
++			return nil
++		}
++		<-allow
++		return nil
++	}}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	verifiedNext(t, h.reading)
++	if _, err := client("a.example", "a.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	a := verifiedNext(t, h.assigned)
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	if err := s.Disconnect(ctx, a.id); err != nil {
++		t.Fatal(err)
++	}
++
++	c := client("b.example", "b.example")
++	done := make(chan error, 1)
++	go func() { _, err := c.Connect(); done <- err }()
++	b := verifiedNext(t, h.assigned)
++	if b.ip != a.ip || b.id <= a.id {
++		t.Fatal(b)
++	}
++	// B already has a number, but Assign has not confirmed it. Finish the
++	// previous idle read and start a fresh read entirely inside Assign.
++	if _, err := h.feed.Write([]byte{0}); err != nil {
++		t.Fatal(err)
++	}
++	h.resume <- struct{}{}
++	verifiedNext(t, h.reading)
++
++	ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0}
++	copy(ip[16:], a.ip.AsSlice())
++	if _, err := h.feed.Write(ip); err != nil {
++		t.Fatal(err)
++	}
++	confirm()
++	if err := verifiedNext(t, done); err != nil {
++		t.Fatal(err)
++	}
++	if peers := s.Peers(); len(peers) != 1 {
++		t.Fatal(peers)
++	}
++	h.resume <- struct{}{}
++	verifiedNext(t, h.reading)
++	if peers := s.Peers(); len(peers) != 1 || peers[0].TxPackets != 0 {
++		t.Fatal("delivered a packet read before Assign returned", peers)
++	}
++	if _, err := h.feed.Write(ip); err != nil {
++		t.Fatal(err)
++	}
++	h.resume <- struct{}{}
++	verifiedNext(t, h.reading)
++	if peers := s.Peers(); len(peers) != 1 || peers[0].TxPackets != 1 {
++		t.Fatal("lost the next packet after Assign", peers)
++	}
++}
++
++func TestVerifiedSessionsQueuedPacket(t *testing.T) {
++	h := &verifiedHooks{reading: make(chan struct{}), resume: make(chan struct{}, 1), queue: make(chan []byte, 4)}
++	s, client := verifiedServer(t, h, "10.8.0.0/29")
++	verifiedNext(t, h.reading)
++	connect := func(name string) verifiedEvent {
++		t.Helper()
++		if _, err := client(name, name).Connect(); err != nil {
++			t.Fatal(err)
++		}
++		lease := verifiedNext(t, h.assigned)
++		_ = s.Peers()
++		return lease
++	}
++	send := func(dst netip.Addr) {
++		ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0}
++		copy(ip[16:], dst.AsSlice())
++		h.queue <- ip
++	}
++	finish := func() {
++		h.resume <- struct{}{}
++		verifiedNext(t, h.reading)
++	}
++	check := func(dst netip.Addr, want uint64) {
++		t.Helper()
++		for _, p := range s.Peers() {
++			if p.Address == dst.String() {
++				if p.TxPackets != want {
++					t.Fatalf("address %v sent %d packets, want %d", dst, p.TxPackets, want)
++				}
++				return
++			}
++		}
++		t.Fatal("no route", dst)
++	}
++	a := connect("a.example")
++	other := connect("other.example")
++	send(other.ip)
++	waitUntil(t, "first TUN packet copied", func() bool { return len(h.queue) == 0 })
++	send(a.ip) // Stays behind an unrelated, already copied packet.
++	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
++	defer cancel()
++	if err := s.Disconnect(ctx, a.id); err != nil {
++		t.Fatal(err)
++	}
++	b := connect("b.example")
++	if b.ip != a.ip {
++		t.Fatal("address was not reused")
++	}
++	newPeer := connect("new.example")
++	send(newPeer.ip)
++	send(other.ip)
++	finish()
++	check(other.ip, 1)
++	finish()
++	check(b.ip, 0)
++	finish()
++	check(newPeer.ip, 1)
++	finish()
++	check(other.ip, 2)
++	send(b.ip)
++	finish()
++	check(b.ip, 1)
++
++	// A second handover while Read waits on an empty device. Only the
++	// ambiguous read is dropped, then the new owner can receive traffic.
++	if err := s.Disconnect(ctx, b.id); err != nil {
++		t.Fatal(err)
++	}
++	next := connect("next.example")
++	send(next.ip)
++	finish()
++	check(next.ip, 0)
++	send(next.ip)
++	finish()
++	check(next.ip, 1)
++}
++
++type closeFailureTUN struct {
++	verifiedTUN
++	err error
++}
++
++func (d closeFailureTUN) Close() error {
++	_ = d.verifiedTUN.Close()
++	return d.err
++}
++
++func TestVerifiedSessionsCloseError(t *testing.T) {
++	reader, writer := io.Pipe()
++	defer writer.Close()
++	want := errors.New("failed to close device")
++	dev := closeFailureTUN{verifiedTUN{PipeReader: reader, closed: make(chan struct{})}, want}
++	s, err := NewServer(ServerConfig{ListenIP: "127.0.0.1", Port500: testUDPPort(t), Port4500: testUDPPort(t), PSK: "test-key", LocalID: "vpn.example", TUN: dev})
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.Abandon()
++	for range 2 {
++		if err := s.Close(); !errors.Is(err, want) {
++			t.Fatalf("lost TUN close failure: %v", err)
++		}
++	}
++}
++
++func TestVerifiedSessionsIdlePumpOnIKEFailure(t *testing.T) {
++	reader, writer := io.Pipe()
++	defer writer.Close()
++	dev := verifiedTUN{PipeReader: reader, closed: make(chan struct{})}
++	// An IKE responder with no transport returns an immediate serve error.
++	s := &Server{ike: &ike.Server{}, tun: dev, pump: dataplane.NewPump(dev, nil, nil, nil)}
++	defer s.Close()
++	done := make(chan error, 1)
++	go func() { done <- s.ListenAndServe() }()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("lost IKE serve error")
++		}
++		select {
++		case <-dev.closed:
++		default:
++			t.Fatal("idle TUN was not closed")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("IKE failure left TUN reader blocked")
++	}
++}
++
++type failedQueueTUN struct {
++	verifiedTUN
++	err error
++}
++
++func (d failedQueueTUN) ReadQueueEmpty() (bool, error) { return false, d.err }
++
++type testReadGuard struct{}
++
++func (testReadGuard) BeforeRead() uint64                    { return 1 }
++func (testReadGuard) AcquireRead(netip.Addr, uint64) func() { return nil }
++
++func TestVerifiedSessionsReadQueueError(t *testing.T) {
++	reader, writer := io.Pipe()
++	defer writer.Close()
++	want := errors.New("queue check failed")
++	dev := failedQueueTUN{verifiedTUN{PipeReader: reader, closed: make(chan struct{})}, want}
++	rt, err := ike.NewServer(ike.Config{ListenIP: "127.0.0.1", Port500: testUDPPort(t), Port4500: testUDPPort(t), LocalID: ike.FQDNIdentity("vpn.example"), PSK: []byte("test-key"), Logger: vlog.Discard()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := &Server{ike: rt, tun: dev, pump: dataplane.NewPump(dev, nil, nil, nil)}
++	s.pump.SetReadGuard(testReadGuard{})
++	defer s.Close()
++	done := make(chan error, 1)
++	go func() { done <- s.ListenAndServe() }()
++	select {
++	case err := <-done:
++		if !errors.Is(err, want) {
++			t.Fatalf("lost queue check error: %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("queue check failure left responder running")
++	}
++}
++
++func TestVerifiedSessionsFailureBeforeDrain(t *testing.T) {
++	work := make(chan struct{})
++	forceClose := sync.OnceFunc(func() { close(work) })
++	defer forceClose()
++	h := &verifiedHooks{
++		serveDone: make(chan error, 1),
++		onRelease: func() error { <-work; return nil },
++	}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	if _, err := client("a.example", "a.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	lease := verifiedNext(t, h.assigned)
++	want := errors.New("TUN read failed during a lease")
++	if err := h.feed.CloseWithError(want); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-h.serveDone:
++		if !errors.Is(err, want) {
++			t.Fatalf("lost TUN read error: %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("ListenAndServe waited for Release before reporting the TUN error")
++	}
++	if got := verifiedNext(t, h.released); got != lease {
++		t.Fatal(got)
++	}
++	if len(s.Peers()) != 0 {
++		t.Fatal("failed responder still has a child")
++	}
++	closed := make(chan error, 1)
++	go func() { closed <- s.Close() }()
++	select {
++	case err := <-closed:
++		t.Fatalf("Close returned before ForceClose: %v", err)
++	case <-time.After(25 * time.Millisecond):
++	}
++	if ip, err := s.pool.Allocate(); err == nil {
++		t.Fatalf("address %v available before Release", ip)
++	}
++	forceClose()
++	if err := verifiedNext(t, closed); err != nil {
++		t.Fatal(err)
++	}
++	if ip, err := s.pool.Allocate(); err != nil || ip.String() != lease.ip.String() {
++		t.Fatalf("address not returned after Release: %v, %v", ip, err)
++	}
++	if len(h.released) != 0 {
++		t.Fatal("duplicate release")
++	}
++}
++
++func TestVerifiedSessionsPlainDevice(t *testing.T) {
++	h := &verifiedHooks{plain: true, reading: make(chan struct{}), serveDone: make(chan error, 1)}
++	s, client := verifiedServer(t, h, "10.8.0.0/30")
++	verifiedNext(t, h.reading)
++	if _, err := client("a.example", "a.example").Connect(); err != nil {
++		t.Fatal(err)
++	}
++	lease := verifiedNext(t, h.assigned)
++	_ = s.Peers()
++	ip := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0}
++	copy(ip[16:], lease.ip.AsSlice())
++	if _, err := h.feed.Write(ip); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-h.serveDone:
++		t.Fatalf("first assignment needs no queue probe: %v", err)
++	case <-h.reading:
++	case <-time.After(time.Second):
++		t.Fatal("reader stopped on a device with no optional queue probe")
++	}
++	if peers := s.Peers(); len(peers) != 1 || peers[0].TxPackets != 1 {
++		t.Fatal(peers)
++	}
++	if err := s.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := verifiedNext(t, h.serveDone); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/internal/ikev2/ike/child_info.go b/internal/ikev2/ike/child_info.go
+--- a/internal/ikev2/ike/child_info.go
++++ b/internal/ikev2/ike/child_info.go
+@@ -91,6 +91,15 @@
+ 	newSA.RecvMsgID = 0
+ 	newSA.SendMsgID = 0
+ 	newSA.Children = sa.Children
++	newSA.verified = sa.verified
++
++	// Register atomically with respect to Disconnect before transferring
++	// ownership. Lock the replacement until the exchange is complete.
++	newSA.mu.Lock()
++	defer newSA.mu.Unlock()
++	if !s.storeSA(newSA) {
++		return
++	}
+ 
+ 	// Detach the migrated state from the old SA so its imminent deletion (the
+ 	// peer sends INFORMATIONAL{D(IKE)} next) neither tears down the inherited
+@@ -111,7 +120,6 @@
+ 	b.Add(payload.TypeKE, false, payload.MarshalKE(payload.KEPayload{Group: suite.DHID, KeyData: ourPub}))
+ 	s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
+ 
+-	s.storeSA(newSA)
+ 	s.log.Printf("ikev2: IKE SA rekeyed with %s (old rSPI=%#x new rSPI=%#x, %d child(ren) migrated)",
+ 		remote, sa.ResponderSPI, newSPIr, len(newSA.Children))
+ }
+@@ -207,9 +215,18 @@
+ 	child.ClientIP6 = sa.ClientIP6
+ 	child.PeerAddr = remote
+ 
++	s.mu.Lock()
++	if v := sa.verified; v != nil {
++		if v.stopping {
++			s.mu.Unlock()
++			return
++		}
++		s.inbound[child.InboundSPI] = v
++	}
++	sa.Children[child.InboundSPI] = child
++	s.mu.Unlock()
+ 	s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
+ 
+-	sa.Children[child.InboundSPI] = child
+ 	s.log.Printf("ikev2: CREATE_CHILD_SA up with %s (in=%#x out=%#x)", remote, child.InboundSPI, child.OutboundSPI)
+ 	if s.cfg.DataPath != nil {
+ 		s.cfg.DataPath.AddChild(sa, child)
+@@ -268,6 +285,13 @@
+ 						if s.cfg.DataPath != nil {
+ 							s.cfg.DataPath.RemoveChild(sa, c)
+ 						}
++						if sa.verified != nil {
++							s.mu.Lock()
++							if s.inbound[in] == sa.verified {
++								delete(s.inbound, in)
++							}
++							s.mu.Unlock()
++						}
+ 						delete(sa.Children, in)
+ 						s.log.Printf("ikev2: deleted Child SA (out=%#x) at peer request", out)
+ 					}
+diff --git a/internal/ikev2/ike/ike_auth.go b/internal/ikev2/ike/ike_auth.go
+--- a/internal/ikev2/ike/ike_auth.go
++++ b/internal/ikev2/ike/ike_auth.go
+@@ -5,6 +5,7 @@
+ 	"encoding/binary"
+ 	"fmt"
+ 	"net"
++	"slices"
+ 
+ 	"github.com/xen0bit/veepin/internal/ikev2/aggfrag"
+ 	"github.com/xen0bit/veepin/internal/ikev2/eap"
+@@ -45,6 +46,11 @@
+ 	sa.IDiForAuth = idPayloadBody(Identity{Type: idi.Type, Data: idi.Data})
+ 	sa.peerMobike = findMobikeSupported(inners)
+ 
++	if s.cfg.VerifiedSessions != nil && (authPay == nil || !checkableIDType(idi.Type)) {
++		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++		return
++	}
++
+ 	// No AUTH payload → the client wants EAP.
+ 	if authPay == nil {
+ 		if s.cfg.RequirePostQuantumAuth {
+@@ -97,7 +103,7 @@
+ 	}
+ 
+ 	// PSK path (single round trip).
+-	if auth.Method != payload.AuthSharedKeyMIC {
++	if s.cfg.VerifiedSessions != nil || auth.Method != payload.AuthSharedKeyMIC {
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+@@ -118,7 +124,7 @@
+ 	b.Add(payload.TypeAUTH, false, payload.MarshalAuth(payload.AuthPayload{
+ 		Method: payload.AuthSharedKeyMIC, Data: ourAuth,
+ 	}))
+-	s.finishIKEAuth(sa, hdr, inners, b, remote)
++	s.finishIKEAuth(sa, hdr, inners, b, remote, nil)
+ }
+ 
+ // handleCertAuth verifies a certificate-authenticated initiator and responds in
+@@ -150,6 +156,10 @@
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
++	if s.cfg.VerifiedSessions != nil && (leaf.IsCA || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth)) {
++		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++		return
++	}
+ 	if err := certMatchesID(leaf, sa.PeerID); err != nil {
+ 		s.log.Printf("ikev2: %s certificate/identity mismatch: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+@@ -190,7 +200,7 @@
+ 	}
+ 	b.Add(payload.TypeAUTH, false, payload.MarshalAuth(payload.AuthPayload{Method: method, Data: authData}))
+ 	s.log.Printf("ikev2: certificate auth ok for %s (id=%v)", remote, sa.PeerID.Type)
+-	s.finishIKEAuth(sa, hdr, inners, b, remote)
++	s.finishIKEAuth(sa, hdr, inners, b, remote, leaf)
+ }
+ 
+ // handleEAPStart responds to the first (AUTH-less) IKE_AUTH: it sends IDr, our
+@@ -323,7 +333,7 @@
+ 	b.Add(payload.TypeAUTH, false, payload.MarshalAuth(payload.AuthPayload{
+ 		Method: payload.AuthSharedKeyMIC, Data: ourAuth,
+ 	}))
+-	s.finishIKEAuth(sa, hdr, inners, b, remote)
++	s.finishIKEAuth(sa, hdr, inners, b, remote, nil)
+ }
+ 
+ // finishIKEAuth completes an IKE_AUTH exchange: it appends the optional CP
+@@ -331,7 +341,7 @@
+ // identity/AUTH payloads as required by the auth mode), sends the encrypted
+ // response, and registers the Child SA.
+ func (s *Server) finishIKEAuth(sa *IKESA, hdr payload.Header, inners []payload.RawPayload,
+-	b *payload.Builder, remote *net.UDPAddr) {
++	b *payload.Builder, remote *net.UDPAddr, leaf *x509.Certificate) {
+ 
+ 	saPay := findInner(inners, payload.TypeSA)
+ 	tsiPay := findInner(inners, payload.TypeTSi)
+@@ -428,8 +438,28 @@
+ 		}))
+ 	}
+ 
++	if s.cfg.VerifiedSessions != nil {
++		if err := s.assignVerified(sa, leaf); err != nil {
++			s.log.Warnf("ikev2: session assignment failed: %v", err)
++			s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++			sa.State = StateClosed
++			s.deleteSA(sa)
++			return
++		}
++	}
++	s.mu.Lock()
++	if sa.verified != nil && sa.verified.stopping {
++		s.mu.Unlock()
++		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++		return
++	}
++	if v := sa.verified; v != nil {
++		s.setOwnerLocked(v, true)
++		if respChild != nil {
++			s.inbound[respChild.InboundSPI] = v
++		}
++	}
+ 	sa.State = StateEstablished
+-	s.mu.Lock()
+ 	delete(s.pending, sa)
+ 	s.mu.Unlock()
+ 	sa.RecvMsgID = hdr.MessageID + 1
+diff --git a/internal/ikev2/ike/server.go b/internal/ikev2/ike/server.go
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -1,10 +1,12 @@
+ package ike
+ 
+ import (
++	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"fmt"
+ 	"net"
++	"net/netip"
+ 	"os"
+ 	"strconv"
+ 	"sync"
+@@ -37,7 +39,8 @@
+ 	ServerCert *tls.Certificate
+ 	// ClientCAs, if set, enables certificate authentication for clients and is
+ 	// the trust anchor their certificates must chain to.
+-	ClientCAs *x509.CertPool
++	ClientCAs        *x509.CertPool
++	VerifiedSessions VerifiedSessions
+ 
+ 	// EAPCredentials, if non-nil, enables EAP-MSCHAPv2 username/password
+ 	// authentication. When a client omits the AUTH payload in IKE_AUTH (asking
+@@ -162,6 +165,13 @@
+ 	byRSPI   map[uint64]*IKESA
+ 	byRemote map[string]*IKESA
+ 	closing  bool
++
++	nextAssignment uint64
++	publications   uint64
++	sessions       map[uint64]*verifiedSession
++	owners         map[netip.Addr]addressOwner
++	inbound        map[uint32]*verifiedSession
++	handlers       sync.WaitGroup
+ }
+ 
+ // NewServer creates a server from cfg.
+@@ -226,6 +236,9 @@
+ 		pending:    make(map[*IKESA]struct{}),
+ 		byRSPI:     make(map[uint64]*IKESA),
+ 		byRemote:   make(map[string]*IKESA),
++		sessions:   make(map[uint64]*verifiedSession),
++		owners:     make(map[netip.Addr]addressOwner),
++		inbound:    make(map[uint32]*verifiedSession),
+ 	}
+ 	s.tr = &transport{
+ 		conn500:    dataplane.NewPacketConn(c500),
+@@ -313,7 +326,11 @@
+ 
+ // ListenAndServe processes messages on the sockets bound by NewServer until
+ // Close. It blocks until the server is closed.
+-func (s *Server) ListenAndServe() error {
++func (s *Server) ListenAndServe() error { return s.Serve(nil) }
++
++// Serve calls failed on the first fatal socket error so the owner can
++// interrupt blocked TUN I/O before the transport joins its other listeners.
++func (s *Server) Serve(failed func()) error {
+ 	if s.tr == nil {
+ 		return fmt.Errorf("ike: server is closed")
+ 	}
+@@ -332,10 +349,10 @@
+ 			}
+ 		}
+ 	}()
+-	s.tr.serve(s.handlePacket, s.isClosing)
++	err := s.tr.serve(s.handlePacket, s.isClosing, failed)
+ 	close(stopReaper)
+ 	<-reaperDone
+-	return nil
++	return err
+ }
+ 
+ // expireUnfinished discards unauthenticated negotiations after a fixed time.
+@@ -419,21 +436,201 @@
+ 	sa.dpdAttempts++
+ }
+ 
+-// Close stops the server.
+-func (s *Server) Close() error {
++// StopAccept interrupts the listeners and starts teardown. A failed
++// listener must be able to report its error while the owner still holds
++// work that will only be canceled after it sees that error.
++func (s *Server) StopAccept() {
+ 	s.mu.Lock()
+ 	s.closing = true
++	for _, v := range s.sessions {
++		s.stopVerifiedLocked(v)
++	}
+ 	s.mu.Unlock()
+ 	if s.tr != nil {
+ 		s.tr.close()
+ 	}
++}
++
++// Close joins all handlers and lease releases, including any started
++// by an earlier StopAccept. No new session can register after closing.
++func (s *Server) Close() error {
++	s.StopAccept()
++	s.handlers.Wait()
++	s.mu.RLock()
++	pending := make([]*verifiedSession, 0, len(s.sessions))
++	for _, v := range s.sessions {
++		pending = append(pending, v)
++	}
++	s.mu.RUnlock()
++	for _, v := range pending {
++		<-v.done
++	}
+ 	return nil
++}
++
++// Register before calling out so a concurrent revocation cannot miss this
++// number. Neither server nor SA locks may be held by the consumer.
++func (s *Server) assignVerified(sa *IKESA, leaf *x509.Certificate) error {
++	ip, ok := netip.AddrFromSlice(sa.ClientIP.To4())
++	if !ok || leaf == nil {
++		return fmt.Errorf("ike: certificate and IPv4 address required")
++	}
++	s.mu.Lock()
++	if s.closing || s.nextAssignment == ^uint64(0) {
++		s.mu.Unlock()
++		return fmt.Errorf("ike: no more assignments")
++	}
++	s.nextAssignment++
++	v := &verifiedSession{
++		id: s.nextAssignment, ip: ip, lease: sa.assigned,
++		members:  map[*IKESA]struct{}{sa: {}},
++		assigned: make(chan struct{}), done: make(chan struct{}),
++	}
++	v.packetDone = v.packets.Done
++	s.sessions[v.id] = v
++	sa.verified = v
++	sa.State = stateRegistering
++	s.mu.Unlock()
++
++	sa.mu.Unlock()
++	err := s.cfg.VerifiedSessions.Assign(leaf, ip, v.id)
++	sa.mu.Lock()
++	close(v.assigned)
++	return err
++}
++
++func (s *Server) Disconnect(ctx context.Context, id uint64) error {
++	s.mu.Lock()
++	v := s.sessions[id]
++	if v == nil {
++		s.mu.Unlock()
++		return nil
++	}
++	s.stopVerifiedLocked(v)
++	s.mu.Unlock()
++	select {
++	case <-v.done:
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++}
++
++// stopVerifiedLocked closes admission before taking a snapshot. All callers
++// join the same worker, including DELETE, idle expiry and server shutdown.
++func (s *Server) stopVerifiedLocked(v *verifiedSession) {
++	if !v.stopping {
++		v.stopping = true
++		s.setOwnerLocked(v, false)
++		go s.releaseVerified(v)
++	}
++}
++
++func (s *Server) releaseVerified(v *verifiedSession) {
++	<-v.assigned
++	for sa := range v.members {
++		// Wait out any exchange that already got this SA, without holding
++		// the table lock. StateClosed also rejects preexisting lookups.
++		sa.mu.Lock()
++		if sa.State != StateClosed {
++			sa.State = StateClosed
++			if s.cfg.DataPath != nil {
++				for _, child := range sa.Children {
++					s.cfg.DataPath.RemoveChild(sa, child)
++				}
++			}
++			s.deleteSA(sa)
++		}
++		clear(sa.Children)
++		sa.mu.Unlock()
++	}
++
++	// Admission has stopped. No Add can race this Wait, even for an
++	// old tunnel snapshot. A blocked packet belongs to just one lease.
++	v.packets.Wait()
++	for s.cfg.VerifiedSessions.Release(context.Background(), v.ip, v.id) != nil {
++		time.Sleep(time.Second)
++	}
++	if s.cfg.ReleaseAddr != nil {
++		s.cfg.ReleaseAddr(v.lease)
++	}
++	s.mu.Lock()
++	delete(s.sessions, v.id)
++	close(v.done)
++	s.mu.Unlock()
++}
++
++// setOwnerLocked retains no reference to a retired session. A failed
++// registration never had an owner and must not consume first use.
++func (s *Server) setOwnerLocked(v *verifiedSession, publish bool) {
++	// Assign may block or finish out of order. Count only successful
++	// admissions, once per assignment, under the same lock as the IP map.
++	if publish {
++		s.publications++
++		v.published = s.publications
++	}
++	ip6, _ := netip.AddrFromSlice(v.lease.IP6)
++	for _, ip := range [...]netip.Addr{v.ip, ip6} {
++		if !ip.IsValid() {
++			continue
++		}
++		old, used := s.owners[ip]
++		if publish {
++			s.owners[ip] = addressOwner{active: v, reused: used}
++		} else if old.active == v {
++			s.owners[ip] = addressOwner{}
++		}
++	}
++}
++
++// BeforeRead snapshots the publication counter without reserving any IP.
++func (s *Server) BeforeRead() uint64 {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	return s.publications
++}
++
++// AcquireRead permits a first assignment and changes to other addresses.
++// If this IP changed hands across the read, its packet may predate the new
++// owner. Otherwise pin the owner through the pump's lookup and send.
++func (s *Server) AcquireRead(dst netip.Addr, before uint64) func() {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	owner := s.owners[dst]
++	v := owner.active
++	if v == nil || (owner.reused && v.published > before) {
++		return nil
++	}
++	v.packets.Add(1)
++	return v.packetDone
++}
++
++func (s *Server) acquireESP(spi uint32) *verifiedSession {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	v := s.inbound[spi]
++	if v == nil || v.stopping {
++		return nil
++	}
++	v.packets.Add(1)
++	return v
+ }
+ 
+ // handleESP forwards inbound ESP datagrams (port 4500) to the data plane, along
+ // with the UDP source address so replies can be sent back to the peer's actual
+ // ESP socket (which differs from its IKE port for a road-warrior client).
+ func (s *Server) handleESP(esp []byte, from *net.UDPAddr) {
++	if s.cfg.VerifiedSessions != nil {
++		spi, ok := dataplane.SPIDemux(esp)
++		if !ok {
++			return
++		}
++		v := s.acquireESP(spi)
++		if v == nil {
++			return
++		}
++		defer v.packets.Done()
++	}
+ 	if dp, ok := s.cfg.DataPath.(espReceiver); ok {
+ 		dp.HandleESP(esp, from)
+ 	}
+@@ -444,7 +641,35 @@
+ // surface gets them one at a time.
+ func (s *Server) handleESPBatch(esp [][]byte, froms []*net.UDPAddr) {
+ 	if dp, ok := s.cfg.DataPath.(espBatchReceiver); ok {
+-		dp.HandleESPBatch(esp, froms)
++		if s.cfg.VerifiedSessions == nil {
++			dp.HandleESPBatch(esp, froms)
++			return
++		}
++		// Split mixed batches before pinning a lease. Consecutive packets
++		// for one Child SA can still use GRO, without waiting on other SAs.
++		for i := 0; i < len(esp); {
++			spi, valid := dataplane.SPIDemux(esp[i])
++			if !valid {
++				i++
++				continue
++			}
++			end := i + 1
++			for end < len(esp) {
++				if next, ok := dataplane.SPIDemux(esp[end]); !ok || next != spi {
++					break
++				}
++				end++
++			}
++			if v := s.acquireESP(spi); v != nil {
++				var peers []*net.UDPAddr
++				if froms != nil {
++					peers = froms[i:end]
++				}
++				dp.HandleESPBatch(esp[i:end], peers)
++				v.packets.Done()
++			}
++			i = end
++		}
+ 		return
+ 	}
+ 	for i, pkt := range esp {
+@@ -543,16 +768,32 @@
+ func (s *Server) lookupByRSPI(rspi uint64) *IKESA {
+ 	s.mu.RLock()
+ 	defer s.mu.RUnlock()
+-	return s.byRSPI[rspi]
+-}
+-
+-func (s *Server) storeSA(sa *IKESA) {
++	sa := s.byRSPI[rspi]
++	if sa != nil && sa.verified != nil && sa.verified.stopping {
++		return nil
++	}
++	return sa
++}
++
++func (s *Server) storeLocked(sa *IKESA) {
++	s.byRSPI[sa.ResponderSPI] = sa
++	if sa.RemoteAddr != nil {
++		sa.registeredRemote = sa.RemoteAddr.String()
++		s.byRemote[sa.registeredRemote] = sa
++	}
++}
++
++func (s *Server) storeSA(sa *IKESA) bool {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	s.byRSPI[sa.ResponderSPI] = sa
+-	if sa.RemoteAddr != nil {
+-		s.byRemote[sa.RemoteAddr.String()] = sa
+-	}
++	if v := sa.verified; v != nil {
++		if v.stopping {
++			return false
++		}
++		v.members[sa] = struct{}{}
++	}
++	s.storeLocked(sa)
++	return true
+ }
+ 
+ // storeInitialSA bounds state created by unauthenticated negotiations.
+@@ -564,10 +805,7 @@
+ 		return false
+ 	}
+ 	s.pending[sa] = struct{}{}
+-	s.byRSPI[sa.ResponderSPI] = sa
+-	if sa.RemoteAddr != nil {
+-		s.byRemote[sa.RemoteAddr.String()] = sa
+-	}
++	s.storeLocked(sa)
+ 	return true
+ }
+ 
+@@ -583,8 +821,23 @@
+ 	// rekey leaves the old and new SAs sharing one remote address, and the new
+ 	// SA has already claimed the slot, so deleting the retired old SA must not
+ 	// evict its successor.
+-	if sa.RemoteAddr != nil && s.byRemote[sa.RemoteAddr.String()] == sa {
+-		delete(s.byRemote, sa.RemoteAddr.String())
++	if s.byRemote[sa.registeredRemote] == sa {
++		delete(s.byRemote, sa.registeredRemote)
++	}
++	if v := sa.verified; v != nil {
++		for spi := range sa.Children {
++			if s.inbound[spi] == v {
++				delete(s.inbound, spi)
++			}
++		}
++		if sa.ClientIP != nil {
++			s.stopVerifiedLocked(v)
++		} else if !v.stopping {
++			// A rekey moved the lease to another member.
++			delete(v.members, sa)
++		}
++		s.mu.Unlock()
++		return
+ 	}
+ 	s.mu.Unlock()
+ 	if s.cfg.ReleaseAddr != nil && (sa.ClientIP != nil || sa.ClientIP6 != nil) {
+@@ -595,6 +848,16 @@
+ // handlePacket is the top-level IKE ingress: parse the header, route by
+ // exchange. on4500 indicates the message arrived on the NAT-T port.
+ func (s *Server) handlePacket(pkt []byte, remote *net.UDPAddr, on4500 bool) {
++	if s.cfg.VerifiedSessions != nil {
++		s.mu.Lock()
++		if s.closing {
++			s.mu.Unlock()
++			return
++		}
++		s.handlers.Add(1)
++		s.mu.Unlock()
++		defer s.handlers.Done()
++	}
+ 	if len(pkt) < payload.HeaderLen {
+ 		return
+ 	}
+diff --git a/internal/ikev2/ike/session.go b/internal/ikev2/ike/session.go
+--- a/internal/ikev2/ike/session.go
++++ b/internal/ikev2/ike/session.go
+@@ -1,9 +1,12 @@
+ package ike
+ 
+ import (
++	"context"
+ 	"crypto/rand"
++	"crypto/x509"
+ 	"encoding/binary"
+ 	"net"
++	"net/netip"
+ 	"sync"
+ 	"time"
+ 
+@@ -23,6 +26,7 @@
+ 	StateEstablished
+ 	StateDeleting
+ 	StateClosed
++	stateRegistering // Assign is running without the SA lock
+ )
+ 
+ func (s SAState) String() string {
+@@ -37,6 +41,8 @@
+ 		return "ESTABLISHED"
+ 	case StateDeleting:
+ 		return "DELETING"
++	case stateRegistering:
++		return "REGISTERING"
+ 	case StateClosed:
+ 		return "CLOSED"
+ 	default:
+@@ -184,6 +190,10 @@
+ 	// assigned records the full address assignment so teardown can release every
+ 	// leased address (both families) back to its pool.
+ 	assigned Assignment
++	// Both the old and new IKE SA reference this session during rekey.
++	verified *verifiedSession
++	// RemoteAddr can change after the SA was inserted into byRemote.
++	registeredRemote string
+ 
+ 	Children map[uint32]*ChildSA // keyed by inbound SPI
+ 
+@@ -261,3 +271,31 @@
+ 	_, _ = rand.Read(b)
+ 	return b
+ }
++
++// VerifiedSessions binds an authenticated peer to a single IPv4 lease.
++type VerifiedSessions interface {
++	Assign(*x509.Certificate, netip.Addr, uint64) error
++	Release(context.Context, netip.Addr, uint64) error
++}
++
++// All mutable fields are protected by Server.mu. Stopping freezes the set
++// of IKE SAs, including any retired SAs still awaiting the peer's DELETE.
++type verifiedSession struct {
++	id         uint64
++	published  uint64
++	ip         netip.Addr
++	lease      Assignment
++	members    map[*IKESA]struct{}
++	stopping   bool
++	packets    sync.WaitGroup
++	packetDone func()
++	assigned   chan struct{}
++	done       chan struct{}
++}
++
++// Keep a tombstone after release. The first owner can receive the first
++// packet of a read that began before the address was ever assigned.
++type addressOwner struct {
++	active *verifiedSession
++	reused bool
++}
+diff --git a/internal/ikev2/ike/transport.go b/internal/ikev2/ike/transport.go
+--- a/internal/ikev2/ike/transport.go
++++ b/internal/ikev2/ike/transport.go
+@@ -1,8 +1,12 @@
+ package ike
+ 
+ import (
++	"errors"
++	"fmt"
+ 	"net"
+ 	"sync"
++	"syscall"
++	"time"
+ 
+ 	"github.com/xen0bit/veepin/dataplane"
+ )
+@@ -111,12 +115,26 @@
+ // serve runs the read loops for both sockets -- and the TCP accept loop when
+ // one is configured -- dispatching IKE messages to handleIKE and ESP datagrams
+ // to the ESP handler. It returns when every loop has finished.
+-func (t *transport) serve(handleIKE func(pkt []byte, from *net.UDPAddr, on4500 bool), closing func() bool) {
++func (t *transport) serve(handleIKE func(pkt []byte, from *net.UDPAddr, on4500 bool), closing func() bool, failed func()) error {
+ 	loops := 2
+ 	if t.tcpLn != nil {
+ 		loops++
+ 	}
+-	done := make(chan struct{}, loops)
++	done := make(chan error, loops)
++	// One broken listener ends service. Delay retryable errors so a busy
++	// kernel or a temporary shortage of buffers cannot cause a spin loop.
++	stop := func(name string, err error) bool {
++		if closing() {
++			done <- nil
++			return true
++		}
++		if retryListener(err) {
++			time.Sleep(10 * time.Millisecond)
++			return false
++		}
++		done <- fmt.Errorf("ike: %s: %w", name, err)
++		return true
++	}
+ 
+ 	// Port 500: only IKE, no marker.
+ 	go func() {
+@@ -124,8 +142,7 @@
+ 		for {
+ 			n, from, err := t.conn500.ReadFromUDP(buf)
+ 			if err != nil {
+-				if closing() {
+-					done <- struct{}{}
++				if stop("UDP IKE", err) {
+ 					return
+ 				}
+ 				continue
+@@ -183,8 +200,7 @@
+ 				}
+ 			}
+ 			if err != nil {
+-				if closing() {
+-					done <- struct{}{}
++				if stop("UDP NAT-T", err) {
+ 					return
+ 				}
+ 				continue
+@@ -200,8 +216,7 @@
+ 			for {
+ 				c, err := t.tcpLn.Accept()
+ 				if err != nil {
+-					if closing() {
+-						done <- struct{}{}
++					if stop("TCP accept", err) {
+ 						return
+ 					}
+ 					continue
+@@ -211,9 +226,25 @@
+ 		}()
+ 	}
+ 
+-	for range loops {
++	err := <-done
++	if err != nil {
++		t.close()
++		// The other listener may be writing to a blocked TUN. Wake the
++		// pump before joining the listeners, even if it is currently idle.
++		if failed != nil {
++			failed()
++		}
++	}
++	for range loops - 1 {
+ 		<-done
+ 	}
++	return err
++}
++
++func retryListener(err error) bool {
++	return errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) ||
++		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ECONNRESET) ||
++		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNREFUSED)
+ }
+ 
+ // serveStream runs one accepted RFC 8229 connection: consume the originator's
+diff --git a/internal/ikev2/ike/transport_failure_test.go b/internal/ikev2/ike/transport_failure_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ikev2/ike/transport_failure_test.go
+@@ -0,0 +1,84 @@
++package ike
++
++import (
++	"errors"
++	"io"
++	"net"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/dataplane"
++	"github.com/xen0bit/veepin/internal/vlog"
++)
++
++type idleReader struct {
++	*io.PipeReader
++	waiting chan struct{}
++}
++
++func (d idleReader) Read(b []byte) (int, error) {
++	close(d.waiting)
++	return d.PipeReader.Read(b)
++}
++
++func (idleReader) Write(b []byte) (int, error) { return len(b), nil }
++
++func TestServerUDPFailureRetry(t *testing.T) {
++	if !retryListener(&net.OpError{Op: "read", Err: syscall.EINTR}) ||
++		!retryListener(syscall.ENOBUFS) || retryListener(syscall.EBADF) || retryListener(net.ErrClosed) {
++		t.Fatal("wrong listener retry policy")
++	}
++}
++
++func TestServerUDPFailure(t *testing.T) {
++	for _, name := range []string{"IKE", "NAT-T"} {
++		t.Run(name, func(t *testing.T) {
++			s, err := NewServer(Config{ListenIP: "127.0.0.1", Port500: freeUDPPort(t), Port4500: freeUDPPort(t), PSK: []byte("test-key"), LocalID: FQDNIdentity("vpn.example"), Logger: vlog.Discard()})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer s.Close()
++			failed, other := s.tr.conn500, s.tr.conn4500
++			if name == "NAT-T" {
++				failed, other = other, failed
++			}
++			reader, writer := io.Pipe()
++			defer writer.Close()
++			dev := idleReader{reader, make(chan struct{})}
++			pump := dataplane.NewPump(dev, nil, nil, nil)
++			stopped := make(chan error, 1)
++			go func() { stopped <- pump.RunUntilError() }()
++			<-dev.waiting
++			done := make(chan error, 1)
++			go func() {
++				done <- s.Serve(func() {
++					pump.Close()
++					_ = dev.Close()
++				})
++			}()
++			if err := failed.Close(); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case err := <-done:
++				if !errors.Is(err, net.ErrClosed) {
++					t.Fatalf("lost UDP failure: %v", err)
++				}
++				if err := other.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
++					t.Fatalf("other UDP socket still open: %v", err)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("permanent UDP error left server running")
++			}
++			select {
++			case err := <-stopped:
++				if err != nil {
++					t.Fatal(err)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("idle pump still running after UDP failure")
++			}
++		})
++	}
++}

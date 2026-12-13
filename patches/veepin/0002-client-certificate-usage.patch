@@ -1,0 +1,75 @@
+--- a/internal/ikev2/ike/certauth.go
++++ b/internal/ikev2/ike/certauth.go
+@@ -485,6 +485,25 @@
+ // oidIPsecIKE is id-kp-ipsecIKE (RFC 4945 §5.1.3.12).
+ var oidIPsecIKE = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 17}
+ 
++// requireClientUsage refuses a certificate restricted to another role.
++// A missing EKU, clientAuth, anyExtendedKeyUsage, or ipsecIKE is allowed.
++func requireClientUsage(cert *x509.Certificate) error {
++	if len(cert.ExtKeyUsage) == 0 && len(cert.UnknownExtKeyUsage) == 0 {
++		return nil
++	}
++	for _, u := range cert.ExtKeyUsage {
++		if u == x509.ExtKeyUsageClientAuth || u == x509.ExtKeyUsageAny {
++			return nil
++		}
++	}
++	for _, oid := range cert.UnknownExtKeyUsage {
++		if oid.Equal(oidIPsecIKE) {
++			return nil
++		}
++	}
++	return errors.New("ike: client certificate's extended key usage does not permit client use")
++}
++
+ // requireServerUsage refuses a responder certificate whose extended key usage
+ // confines it to some other role -- typically a client certificate issued by
+ // the same CA. A certificate with no EKU extension, or one listing serverAuth,
+--- a/internal/ikev2/ike/ike_auth.go
++++ b/internal/ikev2/ike/ike_auth.go
+@@ -146,6 +146,11 @@
+ 	leaf, err := verifyPeerCertChain(leafDER, intermediates, s.cfg.ClientCAs)
+ 	if err != nil {
+ 		s.log.Warnf("ikev2: %s certificate chain rejected: %v", remote, err)
++		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++		return
++	}
++	if err := requireClientUsage(leaf); err != nil {
++		s.log.Warnf("ikev2: %s client certificate usage rejected: %v", remote, err)
+ 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+ 		return
+ 	}
+--- /dev/null
++++ b/internal/ikev2/ike/client_usage_test.go
+@@ -0,0 +1,30 @@
++package ike
++
++import (
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"math/big"
++	"testing"
++	"time"
++
++	"github.com/xen0bit/veepin/internal/vlog"
++)
++
++func TestCertAuthRejectsServerOnlyCertificate(t *testing.T) {
++	ca := newTestCA(t)
++	p500, p4500, srv, _ := certAuthServer(t, ca, ecKey(t, elliptic.P256()))
++	defer srv.Close()
++	key := ecKey(t, elliptic.P256())
++	cert := &x509.Certificate{SerialNumber: big.NewInt(27), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"client.example"}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
++	der, err := x509.CreateCertificate(rand.Reader, cert, ca.cert, key.Public(), ca.key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := NewClient(ClientConfig{ServerHost: "127.0.0.1", ServerPort: p500, NATTPort: p4500, LocalID: FQDNIdentity("client.example"), RemoteID: ptrID(FQDNIdentity("vpn.example")), ClientCert: &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, CARoots: ca.pool, Logger: vlog.Discard()})
++	defer client.Close()
++	if _, err := client.Connect(); err == nil {
++		t.Fatal("server accepted a serverAuth-only client certificate")
++	}
++}

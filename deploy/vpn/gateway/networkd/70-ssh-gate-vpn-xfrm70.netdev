@@ -1,0 +1,18 @@
+# XFRM interface for ssh-gate VPN states on the gateway side.
+#
+# Install as /etc/systemd/network/70-ssh-gate-vpn-xfrm70.netdev and restart
+# systemd-networkd. The interface and its if_id come from the system, not from
+# the VPN process: ssh-gate vpn only adds and removes its own states and
+# policies. InterfaceId below must match the if_id that ssh-gate vpn uses for
+# policies, and 70 is the same reserved number as the TUN device.
+#
+# Independent=yes keeps the interface independent of a physical uplink, so it is
+# created at startup and survives changes to the underlay interface. Checked with
+# systemd 257.13 and kernel 6.12.118 on Debian 13.
+[NetDev]
+Name=xfrm70
+Kind=xfrm
+
+[Xfrm]
+InterfaceId=70
+Independent=yes

@@ -19,17 +19,22 @@
 # release host serves (GitHub rewrites "~" to "." in asset names), so the file
 # verifies next to the downloaded packages rather than in dist/.
 # Override the version with VERSION=..., the builder base with BASE_IMAGE=...,
-# the target list with REVISIONS=... (default below). A new target needs no
-# other change: the release image and its codename come from the revision.
+# the target list with REVISIONS=... (default below), and the writable root
+# holding build/ and dist/ with OUTPUT_ROOT=... (default: the repository).
+# Point OUTPUT_ROOT at a temporary directory to exercise the full run without
+# deleting anything under the repository's own build/ and dist/. A new target
+# needs no other change: the release image and its codename come from the
+# revision.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PLATFORM="${PLATFORM:-linux/amd64}"
-BASE_IMAGE="${BASE_IMAGE:-golang:1.26.11-bookworm}"
-VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')}"
-VERSION="${VERSION:-0.0.0}"
-read -r -a REVISIONS <<<"${REVISIONS:-1~deb12u1 1~deb13u1 1~ubuntu22.04u1 1~ubuntu24.04u1}"
+BASE_IMAGE="${BASE_IMAGE:-golang:1.27.0-bookworm}"
+changelog_version=$(sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' debian/changelog)
+VERSION="${VERSION:-${changelog_version%-*}}"
+[ -n "$VERSION" ] || { echo "cannot determine package version from debian/changelog" >&2; exit 1; }
+read -r -a REVISIONS <<<"${REVISIONS:-1~deb13u1}"
 
 # A revision says which release it targets (~debN, ~ubuntuX.Y), and that
 # release is the environment the package gets checked in. Fail rather than
@@ -62,7 +67,24 @@ sha256_of() {
 	fi
 }
 
-STAGE=build/src
+# OUTPUT_ROOT holds the writable staging tree and the results. Absolute paths
+# throughout: the Docker volume mounts below take them verbatim.
+OUTPUT_ROOT="${OUTPUT_ROOT:-.}"
+if [ "$OUTPUT_ROOT" = "." ]; then
+	OUTPUT_ROOT="$PWD"
+elif [ "${OUTPUT_ROOT#/}" = "$OUTPUT_ROOT" ]; then
+	OUTPUT_ROOT="$PWD/$OUTPUT_ROOT"
+fi
+
+# A source archive need not include Git metadata. scripts/prepare-veepin.sh
+# verifies the full source manifest inside the isolated build.
+[ -f third_party/veepin/go.mod ] || {
+	echo "third_party/veepin is not checked out; run: git submodule update --init third_party/veepin" >&2
+	exit 1
+}
+
+STAGE="$OUTPUT_ROOT/build/src"
+DIST="$OUTPUT_ROOT/dist"
 SRC="ssh-gate-$VERSION"
 BUILDER_IMAGE="ssh-gate-builder:${BASE_IMAGE#*:}"
 
@@ -87,12 +109,20 @@ for rev in "${REVISIONS[@]}"; do
 done
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/$SRC" dist
-rm -f dist/ssh-gate_* dist/SHA256SUMS.txt
+mkdir -p "$STAGE/$SRC" "$DIST"
+rm -f "$DIST"/ssh-gate_* "$DIST"/SHA256SUMS.txt
 
+# The submodule source, the patches and the prepare script stage with the
+# rest of the tree; only Git metadata is dropped. `.git` without a trailing
+# slash matches the submodule's gitlink *file* as well as the repository
+# directory, which would otherwise break inside the container.
 echo "== stage $SRC"
-rsync -a --exclude .git/ --exclude .qwen/ --exclude build/ --exclude dist/ \
-	--exclude '*.deb' ./ "$STAGE/$SRC/"
+rsync -aR --exclude .git --exclude .DS_Store \
+    ./*.go cmd internal go.mod go.sum LICENSE THIRD-PARTY-NOTICES \
+    config.example.yaml docker-compose.e2e.yml deploy/vpn/transparent/config.example.yaml \
+    deploy/vpn/transparent/ssh-gate-transparent.service \
+    ui stats_ui debian deploy/v1 patches/veepin third_party/veepin \
+    scripts/prepare-veepin.sh scripts/v1/check-package.sh packaging/gen-notices.sh "$STAGE/$SRC/"
 
 # The Go build cache lives in a volume: the binary is the same for every
 # revision, so only the first build compiles and runs the tests in full. An
@@ -101,8 +131,8 @@ for i in "${!REVISIONS[@]}"; do
 	rev=${REVISIONS[$i]}
 	echo "== build $VERSION-$rev (${DISTS[$i]})"
 	docker run --rm --platform "$PLATFORM" \
-		-v "$PWD/$STAGE":/w \
-		-v "$PWD/dist":/out \
+		-v "$STAGE":/w \
+		-v "$DIST":/out \
 		-v ssh-gate-gomod:/go/pkg/mod \
 		-v ssh-gate-gocache:/gocache -e GOCACHE=/gocache \
 		-e DEB_VERSION="$VERSION-$rev" -e DIST="${DISTS[$i]}" -e SRC="$SRC" \
@@ -120,28 +150,84 @@ done
 
 echo "== verify"
 for rev in "${REVISIONS[@]}"; do
-	deb="dist/ssh-gate_${VERSION}-${rev}_amd64.deb"
+	deb="$DIST/ssh-gate_${VERSION}-${rev}_amd64.deb"
 	image=$(container_for_revision "$rev")
 	echo "-- $rev in $image"
-	docker run --rm --platform "$PLATFORM" \
-		-v "$PWD/dist":/out:ro -e DEB="/out/$(basename "$deb")" \
-		"$image" sh -c '
-			set -e
-			dpkg-deb -I "$DEB" >/dev/null
-			dpkg-deb -f "$DEB" Package Version Architecture Depends
-			dpkg-deb -e "$DEB" /tmp/ctl
-			printf "conffiles: "
-			cat /tmp/ctl/conffiles 2>/dev/null || echo none
-			dpkg-deb -c "$DEB" | awk "{print \$NF}" | grep -v "^\./$"
-			# The maintainer scripts must leave files they do not own alone.
-			# --force-depends: the check needs no network for ca-certificates.
-			mkdir -p /etc/defaults
-			echo keep >/etc/defaults/other
-			dpkg -i --force-depends "$DEB" >/dev/null
-			test -f /etc/ssh-gate/config.yaml
-			grep -Fxq /etc/ssh-gate/config.yaml /tmp/ctl/conffiles
-			test -f /etc/defaults/other || { echo "postinst removed /etc/defaults/other" >&2; exit 1; }
-			echo "install: ok"'
+	docker run --rm -i --platform "$PLATFORM" --network none \
+		-v "$DIST":/out:ro -v "$STAGE/$SRC":/src:ro \
+		-e DEB="/out/$(basename "$deb")" -e EXPECTED="$VERSION-$rev" \
+		"$image" bash -eu -o pipefail <<'CHECK'
+bash /src/scripts/v1/check-package.sh "$DEB"
+test "$(dpkg-deb -f "$DEB" Version)" = "$EXPECTED"
+dpkg-deb -e "$DEB" /tmp/ctl
+if sh /tmp/ctl/preinst upgrade 0.8.0-13 "$EXPECTED"; then
+	echo "accepted an in-place upgrade from 0.8" >&2
+	exit 1
+fi
+
+# A previous DynamicUser installation can leave a symlink after removal.
+mkdir -p /var/lib/private/ssh-gate
+echo old >/var/lib/private/ssh-gate/state
+ln -s private/ssh-gate /var/lib/ssh-gate
+if sh /tmp/ctl/preinst install; then
+	echo "accepted legacy state" >&2
+	exit 1
+fi
+test -L /var/lib/ssh-gate
+test "$(stat -c %u /var/lib/private/ssh-gate)" = 0
+grep -qx old /var/lib/private/ssh-gate/state
+unlink /var/lib/ssh-gate
+mv /var/lib/private/ssh-gate /tmp/legacy-state
+
+# This offline container checks maintainer scripts. Full dependency resolution
+# and service startup are tested in the disposable systemd VM.
+mkdir -p /etc/default
+echo keep >/etc/default/ssh-gate-other
+dpkg -i --force-depends "$DEB" >/dev/null
+test ! -e /etc/ssh-gate/pki
+test -e /etc/systemd/system/multi-user.target.wants/ssh-gate.service
+test "$(id -u ssh-gate)" -ne 0
+test "$(id -gn ssh-gate)" = ssh-gate
+for path in /var/lib/ssh-gate /run/ssh-gate; do
+	test "$(stat -c '%U:%G:%a' "$path")" = ssh-gate:ssh-gate:700
+done
+runuser -u ssh-gate -- /usr/bin/ssh-gate -t
+runuser -u ssh-gate -- /usr/bin/ssh-gate -t --config /usr/share/doc/ssh-gate/example.yaml
+test -z "$(find /var/lib/ssh-gate /run/ssh-gate -mindepth 1 -print -quit)"
+# A prepared but empty directory is valid even without a previous version.
+sh /tmp/ctl/preinst install
+
+mkdir -p /var/lib/ssh-gate-transparent /etc/ssh-gate/pki/example/private
+echo leased >/var/lib/ssh-gate-transparent/vpn-addresses.json
+echo secret >/etc/ssh-gate/pki/example/private/ca.key
+echo retained >/var/lib/ssh-gate/operator-data
+echo '# operator' >>/etc/ssh-gate/config.yaml
+check_data() {
+	grep -qx keep /etc/default/ssh-gate-other
+	grep -qx leased /var/lib/ssh-gate-transparent/vpn-addresses.json
+	grep -qx secret /etc/ssh-gate/pki/example/private/ca.key
+	grep -qx retained /var/lib/ssh-gate/operator-data
+}
+sh /tmp/ctl/preinst upgrade "$EXPECTED" "$EXPECTED"
+dpkg -i --force-depends "$DEB" >/dev/null
+grep -qx '# operator' /etc/ssh-gate/config.yaml
+test -e /etc/systemd/system/multi-user.target.wants/ssh-gate.service
+check_data
+dpkg -r ssh-gate >/dev/null
+grep -qx '# operator' /etc/ssh-gate/config.yaml
+check_data
+sh /tmp/ctl/preinst install "$EXPECTED" "$EXPECTED"
+dpkg --purge ssh-gate >/dev/null
+check_data
+if sh /tmp/ctl/preinst install; then
+	echo "accepted retained state after purge" >&2
+	exit 1
+fi
+check_data
+test ! -e /etc/ssh-gate/config.yaml
+test ! -L /etc/systemd/system/multi-user.target.wants/ssh-gate.service
+echo "install/reinstall/remove/purge: ok"
+CHECK
 done
 
 # One line per package: "<hash>  <name>". The names are the ones the release host
@@ -151,14 +237,14 @@ done
 echo "== checksums"
 {
 	for rev in "${REVISIONS[@]}"; do
-		deb="dist/ssh-gate_${VERSION}-${rev}_amd64.deb"
+		deb="$DIST/ssh-gate_${VERSION}-${rev}_amd64.deb"
 		if [ ! -f "$deb" ]; then
 			echo "missing $deb, refusing to write checksums" >&2
 			exit 1
 		fi
 		printf '%s  %s\n' "$(sha256_of "$deb")" "$(basename "$deb" | tr '~' '.')"
 	done
-} > dist/SHA256SUMS.txt
-cat dist/SHA256SUMS.txt
+} >"$DIST/SHA256SUMS.txt"
+cat "$DIST/SHA256SUMS.txt"
 
-ls -l dist/
+ls -l "$DIST/"

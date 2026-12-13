@@ -1,0 +1,56 @@
+# ssh-gate VPN transport: keeps one "ssh -w 70:70" to the exit host up.
+#
+# Install as /etc/systemd/system/ssh-gate-vpn-transport.service, then run
+# "systemd-analyze verify" and the checks in deploy/vpn/gateway/README.md.
+# Checked with systemd 257.13, OpenSSH 10.0p2 and kernel 6.12.118 on Debian 13.
+#
+# This unit owns one ssh process and nothing else. systemd-networkd creates and
+# addresses tun70 from its own .netdev and .network files, ssh-gate vpn owns the
+# XFRM side, and the proxy keeps its own service, keys and interfaces. The unit
+# adds no route, no firewall rule and no readiness helper.
+
+[Unit]
+Description=ssh-gate VPN transport (ssh -w 70:70 to the exit host)
+# tun70 exists once systemd-networkd has started; the exit host has to be
+# reachable, so the transport also lines up behind the usual network target.
+Wants=systemd-networkd.service network-online.target
+After=systemd-networkd.service network-online.target
+# A long outage must not leave the unit in a state it cannot leave on its own.
+# RestartSec below is what spaces the attempts out.
+StartLimitIntervalSec=0
+
+[Service]
+# The transport account. tun70 belongs to it (see the [Tun] User= entry in
+# deploy/vpn/gateway/networkd/70-ssh-gate-vpn-tun70.netdev), so opening the
+# device needs no privileges.
+User=ssh-gate-vpn
+Group=ssh-gate-vpn
+Type=simple
+# Only -N, -T and the pinned device numbers are given here; everything else,
+# including the host key file and the identity, comes from the -F file.
+ExecStart=/usr/bin/ssh -F /etc/ssh-gate/vpn-transport.conf -N -T -w 70:70 vpn-exit
+# ssh exits non-zero on every failure, including "host key verification failed"
+# and a refused tunnel. Restart unconditionally with a pause, so a temporary
+# loss of the exit host is recovered by the next attempt.
+Restart=always
+RestartSec=15
+# SIGTERM ends the client and its children; the persistent tun70 survives.
+TimeoutStopSec=30
+KillMode=control-group
+
+# No CAP_NET_ADMIN and no other capability: the process only opens /dev/net/tun.
+# PrivateDevices has to stay off, otherwise the device is hidden inside the
+# service and the tunnel can never open.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateDevices=no
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+UMask=0077
+SyslogIdentifier=ssh-gate-vpn-transport
+
+[Install]
+WantedBy=multi-user.target

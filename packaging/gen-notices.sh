@@ -7,7 +7,7 @@
 # Run it where the Go toolchain is available, for example in the packaging
 # builder image:
 #
-#   docker run --rm -v "$PWD:/w" -w /w golang:1.26.11-bookworm bash packaging/gen-notices.sh
+#   docker run --rm -v "$PWD:/w" -w /w golang:1.27.0-bookworm bash packaging/gen-notices.sh
 #
 # debian/rules checks that the committed file still matches what this script
 # produces, so an unnoticed dependency change fails the package build instead
@@ -17,6 +17,12 @@ set -eu
 GO=${GO:-go}
 out=${1:-THIRD-PARTY-NOTICES}
 line='------------------------------------------------------------------------------'
+
+# The licenses have to be the ones of the module versions go.mod requires. In
+# workspace mode (GOWORK set by the build, see scripts/prepare-veepin.sh) the
+# patched veepin copy is what `go list` reports, with an empty version, and the
+# file would record that instead of the published module.
+export GOWORK=off GOOS=linux CGO_ENABLED=0 LC_ALL=C
 
 # License-ish files of a module directory: top level first, then the
 # subdirectory convention some modules use.
@@ -37,7 +43,13 @@ license_files() {
 	return 0
 }
 
-main_module=$($GO list -m)
+# Collect both build targets and the internal packages, without test imports.
+# Keep go list outside the pipeline and check it before truncating the output.
+modules=$($GO list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' . ./cmd/ssh-gate ./internal/...)
+if [ -z "$modules" ]; then
+	echo "go list found no third-party modules" >&2
+	exit 1
+fi
 
 {
 	echo '=============================================================================='
@@ -46,7 +58,7 @@ main_module=$($GO list -m)
 	echo
 	echo 'ssh-gate is distributed under the MIT license; see LICENSE.'
 	echo
-	echo 'The ssh-gate binary statically links the Go modules listed below. Each entry'
+	echo 'The ssh-gate build targets use the Go modules listed below. Each entry'
 	echo 'gives the module path and version from go.mod, the license file names as'
 	echo 'shipped by the module, and the full text of every such file.'
 	echo
@@ -54,9 +66,8 @@ main_module=$($GO list -m)
 	echo
 	# go list -deps prints one line per imported package, so collapse it to one
 	# line per module.
-	$GO list -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' . |
+	printf '%s\n' "$modules" |
 		grep -v '^$' |
-		awk -F'|' -v me="$main_module" '$1 != me' |
 		sort -t'|' -k1,1 -u |
 		while IFS='|' read -r path version dir; do
 			echo "$line"

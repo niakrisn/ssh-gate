@@ -1,0 +1,1079 @@
+diff --git a/ikev2/address_events_test.go b/ikev2/address_events_test.go
+new file mode 100644
+index 0000000..4d9ee62
+--- /dev/null
++++ b/ikev2/address_events_test.go
+@@ -0,0 +1,295 @@
++package ikev2
++
++import (
++	"errors"
++	"fmt"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++)
++
++// recordingLifecycle is a test AddressLifecycle that records every callback in
++// call order and can be told to fail the reset, every assign, or the first N
++// releases.
++type recordingLifecycle struct {
++	mu            sync.Mutex
++	order         []string
++	resetPrefixes []netip.Prefix
++	assignIDs     map[netip.Addr]uint64
++	releaseIDs    map[netip.Addr][]uint64
++
++	resetErr  error
++	assignErr error
++	// releaseFailures makes the first N Release calls return an error; the
++	// dispatcher must keep retrying until one is acknowledged.
++	releaseFailures int
++}
++
++func newRecordingLifecycle() *recordingLifecycle {
++	return &recordingLifecycle{
++		assignIDs:  map[netip.Addr]uint64{},
++		releaseIDs: map[netip.Addr][]uint64{},
++	}
++}
++
++func (l *recordingLifecycle) ResetPool(pool netip.Prefix) error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.order = append(l.order, "reset")
++	l.resetPrefixes = append(l.resetPrefixes, pool)
++	return l.resetErr
++}
++
++func (l *recordingLifecycle) Assign(ip netip.Addr, id uint64) error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.order = append(l.order, fmt.Sprintf("assign:%s:%d", ip, id))
++	l.assignIDs[ip] = id
++	return l.assignErr
++}
++
++func (l *recordingLifecycle) Release(ip netip.Addr, id uint64) error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.order = append(l.order, fmt.Sprintf("release:%s:%d", ip, id))
++	l.releaseIDs[ip] = append(l.releaseIDs[ip], id)
++	if l.releaseFailures > 0 {
++		l.releaseFailures--
++		return errors.New("release not acknowledged")
++	}
++	return nil
++}
++
++func (l *recordingLifecycle) mark(name string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.order = append(l.order, name)
++}
++
++func (l *recordingLifecycle) callOrder() []string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return append([]string(nil), l.order...)
++}
++
++func (l *recordingLifecycle) assignID(ip netip.Addr) uint64 {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.assignIDs[ip]
++}
++
++func (l *recordingLifecycle) releaseCount(ip netip.Addr) int {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return len(l.releaseIDs[ip])
++}
++
++func (l *recordingLifecycle) releases(ip netip.Addr) []uint64 {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return append([]uint64(nil), l.releaseIDs[ip]...)
++}
++
++// waitUntil polls cond until it holds or the deadline passes, so time-based
++// tests stay fast on success and still fail loudly on a broken dispatcher.
++func waitUntil(t *testing.T, what string, cond func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if cond() {
++			return
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	t.Fatalf("timed out waiting for %s", what)
++}
++
++// TestAddressLifecycleResetAssignRelease fixes the base contract: the pool
++// reset is issued by the dispatcher's construction (which NewServer performs
++// before the IKE sockets are bound, so it always precedes service), IDs are
++// increasing and non-zero, and a release is delivered once and only once with
++// the id the assignment got.
++func TestAddressLifecycleResetAssignRelease(t *testing.T) {
++	prefix := netip.MustParsePrefix("10.10.10.0/24")
++
++	// A reset the listener refuses aborts construction: the dispatcher is not
++	// usable and its context is already stopped.
++	bad := newRecordingLifecycle()
++	bad.resetErr = errors.New("state file unreadable")
++	if _, err := newAddressNotifier(bad, prefix); err == nil {
++		t.Fatal("newAddressNotifier accepted an unacknowledged pool reset")
++	}
++
++	lc := newRecordingLifecycle()
++	n, err := newAddressNotifier(lc, prefix)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer n.stop()
++	n.retry = 10 * time.Millisecond
++
++	// Construction is the reset: nothing may have been dispatched before it,
++	// and it may only happen before any socket can serve.
++	if got := lc.callOrder(); len(got) != 1 || got[0] != "reset" {
++		t.Fatalf("call order after construction = %v, want a lone reset", got)
++	}
++	if !lc.resetPrefixes[0].IsValid() || lc.resetPrefixes[0] != prefix.Masked() {
++		t.Fatalf("reset prefix = %s, want %s", lc.resetPrefixes[0], prefix.Masked())
++	}
++
++	a1 := netip.MustParseAddr("10.10.10.2")
++	a2 := netip.MustParseAddr("10.10.10.3")
++	if err := n.assign(a1); err != nil {
++		t.Fatalf("assign %s: %v", a1, err)
++	}
++	if err := n.assign(a2); err != nil {
++		t.Fatalf("assign %s: %v", a2, err)
++	}
++	id1, id2 := lc.assignID(a1), lc.assignID(a2)
++	if id1 == 0 || id2 == 0 || id2 <= id1 {
++		t.Fatalf("assignment ids %d, %d: want non-zero and increasing", id1, id2)
++	}
++
++	freed := make(chan bool, 1)
++	n.release(a1, func() { freed <- true })
++	select {
++	case <-freed:
++	case <-time.After(3 * time.Second):
++		t.Fatal("pool free never ran after an acknowledged release")
++	}
++	if got := lc.releaseCount(a1); got != 1 {
++		t.Fatalf("Release calls for %s = %d, want 1", a1, got)
++	}
++	if id := lc.releases(a1)[0]; id != id1 {
++		t.Fatalf("Release carried id %d, want the assigned id %d", id, id1)
++	}
++
++	// A repeated release for an address already released is a no-op: no new
++	// callback, no second free.
++	n.release(a1, func() { freed <- true })
++	time.Sleep(100 * time.Millisecond)
++	if got := lc.releaseCount(a1); got != 1 {
++		t.Fatalf("Release calls after a repeat = %d, want still 1", got)
++	}
++	if len(freed) != 0 {
++		t.Fatal("repeat release ran the free callback twice")
++	}
++}
++
++// TestAddressLifecycleAssignFailureKeepsLeaseReserved fixes the failure path
++// NewServer wires into AssignAddr: a refused Assign returns the error (so no
++// address reaches the client) and the same id then runs through the retryable
++// release, keeping the address out of the pool until that release is
++// acknowledged.
++func TestAddressLifecycleAssignFailureKeepsLeaseReserved(t *testing.T) {
++	lc := newRecordingLifecycle()
++	lc.assignErr = errors.New("ssh-gate refused the assignment")
++	n, err := newAddressNotifier(lc, netip.MustParsePrefix("10.10.10.0/24"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer n.stop()
++	n.retry = 20 * time.Millisecond
++
++	ip := netip.MustParseAddr("10.10.10.2")
++	if err := n.assign(ip); err == nil {
++		t.Fatal("assign accepted despite a failing listener")
++	}
++	id := lc.assignID(ip)
++	if id == 0 {
++		t.Fatal("a failed assign recorded no id to release")
++	}
++
++	// The caller contract (mirrors NewServer's AssignAddr wiring): the failed
++	// assignment goes through the same retryable release as a teardown.
++	// Five refusals keep the lease reserved long enough to observe that free
++	// has not run without racing the success on a loaded machine.
++	lc.releaseFailures = 5
++	freed := make(chan bool, 1)
++	n.release(ip, func() { freed <- true })
++
++	waitUntil(t, "two refused release attempts", func() bool { return lc.releaseCount(ip) >= 2 })
++	if len(freed) != 0 {
++		t.Fatal("free ran while releases were still being refused; the lease must stay reserved")
++	}
++	waitUntil(t, "the acknowledged release", func() bool { return lc.releaseCount(ip) >= 6 })
++	select {
++	case <-freed:
++	case <-time.After(3 * time.Second):
++		t.Fatal("free never ran after the release was acknowledged")
++	}
++	for _, rid := range lc.releases(ip) {
++		if rid != id {
++			t.Fatalf("release carried id %d, want the failed assignment's id %d", rid, id)
++		}
++	}
++}
++
++// TestAddressLifecycleReleaseRetriesBeforePoolFree fixes that the pool only
++// reclaims an address after the release is acknowledged: every failed attempt
++// keeps the lease reserved, and the free runs after the success.
++func TestAddressLifecycleReleaseRetriesBeforePoolFree(t *testing.T) {
++	lc := newRecordingLifecycle()
++	n, err := newAddressNotifier(lc, netip.MustParsePrefix("10.10.10.0/24"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer n.stop()
++	n.retry = 10 * time.Millisecond
++
++	ip := netip.MustParseAddr("10.10.10.2")
++	if err := n.assign(ip); err != nil {
++		t.Fatal(err)
++	}
++	lc.releaseFailures = 3
++	freed := make(chan bool, 1)
++	n.release(ip, func() { lc.mark("free"); freed <- true })
++
++	select {
++	case <-freed:
++	case <-time.After(3 * time.Second):
++		t.Fatal("free never ran after the release was finally acknowledged")
++	}
++	if got := lc.releaseCount(ip); got < 4 {
++		t.Fatalf("Release calls = %d, want at least 4 (3 refusals + the success)", got)
++	}
++	order := lc.callOrder()
++	last := order[len(order)-1]
++	if last != "free" {
++		t.Fatalf("last event = %q, want the free callback after the acknowledged release", last)
++	}
++}
++
++// TestAddressLifecycleCloseStopsRetry fixes that stopping the notifier (which
++// Close does) ends the retry loop: no further Release calls and, deliberately,
++// no free either — the server is gone, so returning the address to its pool
++// would hand it to a new client of a server that no longer serves.
++func TestAddressLifecycleCloseStopsRetry(t *testing.T) {
++	lc := newRecordingLifecycle()
++	// Effectively "always fail": the counter only decrements on a Release call.
++	lc.releaseFailures = 1 << 30
++	n, err := newAddressNotifier(lc, netip.MustParsePrefix("10.10.10.0/24"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	n.retry = 10 * time.Millisecond
++
++	ip := netip.MustParseAddr("10.10.10.2")
++	if err := n.assign(ip); err != nil {
++		t.Fatal(err)
++	}
++	freed := make(chan bool, 1)
++	n.release(ip, func() { freed <- true })
++
++	waitUntil(t, "several refused release attempts", func() bool { return lc.releaseCount(ip) >= 3 })
++	n.stop()
++	settled := lc.releaseCount(ip)
++	time.Sleep(100 * time.Millisecond)
++	if got := lc.releaseCount(ip); got != settled {
++		t.Fatalf("Release kept retrying after stop: %d, want %d", got, settled)
++	}
++	if len(freed) != 0 {
++		t.Fatal("free ran although the release was never acknowledged")
++	}
++}
+diff --git a/ikev2/address_release.go b/ikev2/address_release.go
+new file mode 100644
+index 0000000..3cb2875
+--- /dev/null
++++ b/ikev2/address_release.go
+@@ -0,0 +1,85 @@
++package ikev2
++
++import (
++	"context"
++	"fmt"
++	"net/netip"
++	"sync"
++	"time"
++)
++
++// addressNotifier dispatches lease events to the caller-supplied
++// AddressLifecycle and keeps the pools honest: an address returns to its pool
++// only after the listener has acknowledged the release carrying the id that
++// assignment got, retrying once a second until confirmed or the server closes.
++type addressNotifier struct {
++	lc    AddressLifecycle
++	ctx   context.Context
++	stop  context.CancelFunc
++	retry time.Duration
++
++	mu   sync.Mutex
++	next uint64
++	ids  map[netip.Addr]uint64
++}
++
++// newAddressNotifier wires the dispatcher and performs the pool reset. The
++// reset must be acknowledged before any IKE socket can serve: a listener still
++// holding state for addresses this pool is about to hand out would race the
++// first assignment. On failure the caller must abort construction.
++func newAddressNotifier(lc AddressLifecycle, pool netip.Prefix) (*addressNotifier, error) {
++	ctx, stop := context.WithCancel(context.Background())
++	n := &addressNotifier{lc: lc, ctx: ctx, stop: stop, retry: time.Second, ids: make(map[netip.Addr]uint64)}
++	if err := lc.ResetPool(pool.Masked()); err != nil {
++		stop()
++		return nil, fmt.Errorf("ikev2: address pool reset: %w", err)
++	}
++	return n, nil
++}
++
++// assign issues a new assignment id and confirms it with the listener before
++// the address is handed to the client. The id stays registered even when the
++// confirmation fails, so the caller's follow-up release carries the same id:
++// the listener may have committed the assignment before its answer was lost.
++func (n *addressNotifier) assign(ip netip.Addr) error {
++	n.mu.Lock()
++	n.next++
++	id := n.next
++	n.ids[ip] = id
++	n.mu.Unlock()
++	return n.lc.Assign(ip, id)
++}
++
++// release pushes the address through the listener's release for the assignment
++// id that currently owns it, retrying until acknowledged; free runs on
++// confirmation, so the pool keeps the address reserved meanwhile. A release
++// for an address already freed is a no-op (its id is gone), and a free for a
++// superseded id never runs, so a late release can never evict a new owner of
++// the same address.
++func (n *addressNotifier) release(ip netip.Addr, free func()) {
++	n.mu.Lock()
++	id := n.ids[ip]
++	n.mu.Unlock()
++	if id == 0 {
++		return
++	}
++	// Each worker owns a still-reserved pool entry, bounding workers by pool size.
++	go func() {
++		for n.ctx.Err() == nil {
++			if err := n.lc.Release(ip, id); err == nil {
++				n.mu.Lock()
++				if n.ids[ip] == id {
++					delete(n.ids, ip)
++					free()
++				}
++				n.mu.Unlock()
++				return
++			}
++			select {
++			case <-n.ctx.Done():
++				return
++			case <-time.After(n.retry):
++			}
++		}
++	}()
++}
+diff --git a/ikev2/server.go b/ikev2/server.go
+index 99efc68..4eed4b3 100644
+--- a/ikev2/server.go
++++ b/ikev2/server.go
+@@ -20,6 +20,38 @@ import (
+ 	"github.com/xen0bit/veepin/internal/vlog"
+ )
+ 
++// AddressLifecycle receives the server's address events as direct calls, so a
++// host process can keep its own state aligned with every lease before the
++// address is used or reused.
++//
++// Scope: events mirror IPv4 assignments only. Assign and Release fire solely
++// for leases that carry an IPv4 address; an IPv6-only lease never reaches these
++// callbacks and stays internal to VeePin, so it is not reflected in the host's
++// state. For a dual-stack lease the IPv4 address is the one reported, and the
++// confirmed IPv4 release is what gates freeing both the IPv4 and IPv6 pools.
++//
++// The server drives it as follows:
++//
++//   - ResetPool runs once at construction, before any IKE socket is opened,
++//     with the IPv4 pool in CIDR form. A host process that persisted leases
++//     across a restart clears them here; a returned error aborts server
++//     construction.
++//   - Assign runs before the address is handed to the client. Returning an
++//     error refuses the lease: the client is not given the address, and the
++//     same id is then pushed through Release until it is acknowledged.
++//   - Release runs whenever an IPv4-bearing lease ends, outside the server's
++//     SA-table lock, and is retried every second until it returns nil or the
++//     server closes. Only a nil return frees the address (both families of a
++//     dual-stack lease) back to its pools.
++//
++// Ids are issued per assignment and strictly increasing; a callback for an
++// older id must never disturb state belonging to a newer one.
++type AddressLifecycle interface {
++	ResetPool(pool netip.Prefix) error
++	Assign(ip netip.Addr, id uint64) error
++	Release(ip netip.Addr, id uint64) error
++}
++
+ // ServerConfig configures an IKEv2 responder and its userspace data path.
+ type ServerConfig struct {
+ 	// ListenIP is the local IP to bind the IKE sockets on (default 0.0.0.0).
+@@ -41,6 +73,13 @@ type ServerConfig struct {
+ 	// Pool is the internal IPv4 address pool handed to clients in CIDR form
+ 	// (default 10.10.10.0/24). Its first host is the server's tunnel address.
+ 	Pool string
++	// AddressLifecycle, when set, receives acknowledged lease events
++	// directly: the pool reset before the IKE sockets are opened, each
++	// IPv4-bearing assignment before the address reaches the client, and
++	// each matching release before the address returns to the pool (see
++	// AddressLifecycle for the IPv4-only scope). When nil the server manages
++	// its pools alone, as before.
++	AddressLifecycle AddressLifecycle
+ 	// Pool6 is the internal IPv6 address pool (default fd00:10:10::/64). When set,
+ 	// clients are assigned an IPv6 address as well (dual-stack) via config mode.
+ 	Pool6 string
+@@ -122,8 +161,9 @@ type Server struct {
+ 	pool  *dataplane.AddrPool
+ 	pool6 *dataplane.AddrPool6 // always set: Pool6 defaults, so every server is dual-stack
+ 
+-	gateway  net.IP
+-	gateway6 netip.Addr
++	gateway       net.IP
++	gateway6      netip.Addr
++	addressEvents *addressNotifier
+ }
+ 
+ // NewServer builds a server from cfg: it opens the TUN device, creates the
+@@ -205,6 +245,29 @@ func NewServer(cfg ServerConfig) (*Server, error) {
+ 		return nil, fmt.Errorf("ikev2: open TUN: %w", err)
+ 	}
+ 
++	var events *addressNotifier
++	if cfg.AddressLifecycle != nil {
++		prefix, perr := netip.ParsePrefix(poolCIDR)
++		if perr != nil {
++			tun.Close()
++			return nil, perr
++		}
++		// The pool reset runs here, before ike.NewServer binds the IKE
++		// sockets, so no client can be served against state the listener
++		// has not yet cleared; a refused reset closes the TUN and aborts.
++		ev, aerr := newAddressNotifier(cfg.AddressLifecycle, prefix)
++		if aerr != nil {
++			tun.Close()
++			return nil, aerr
++		}
++		events = ev
++	}
++	free := func(a ike.Assignment) {
++		pool.Release(a.IP4)
++		if ip6, ok := netip.AddrFromSlice(a.IP6); ok {
++			pool6.Release(ip6)
++		}
++	}
+ 	srv, err := ike.NewServer(ike.Config{
+ 		ListenIP:               cfg.ListenIP,
+ 		Port500:                cfg.Port500,
+@@ -228,6 +291,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
+ 					return ike.Assignment{}, aerr
+ 				}
+ 				a.IP4, a.Netmask, a.DNS = ip, pool.Netmask(), cfg.DNS
++				if events != nil {
++					addr, _ := netip.AddrFromSlice(ip)
++					if err := events.assign(addr.Unmap()); err != nil {
++						// The listener may have committed the assignment before its
++						// answer was lost; the retryable release reconciles it.
++						events.release(addr.Unmap(), func() { free(a) })
++						return ike.Assignment{}, fmt.Errorf("ikev2: address assignment notification: %w", err)
++					}
++				}
+ 			}
+ 			// Dual-stack, but only when the client asked: an unrequested IPv6
+ 			// lease is legal, breaks libreswan, and leaks an address per
+@@ -245,17 +317,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
+ 			return a, nil
+ 		},
+ 		ReleaseAddr: func(a ike.Assignment) {
+-			pool.Release(a.IP4)
+-			if a.IP6 != nil {
+-				if ip6, ok := netip.AddrFromSlice(a.IP6); ok {
+-					pool6.Release(ip6)
+-				}
++			if ip, ok := netip.AddrFromSlice(a.IP4); events != nil && ok {
++				events.release(ip.Unmap(), func() { free(a) })
++				return
+ 			}
++			free(a)
+ 		},
+ 		EAPCredentials: eapLookup,
+ 		EAPServerName:  cfg.LocalID,
+ 	})
+ 	if err != nil {
++		if events != nil {
++			events.stop()
++		}
+ 		tun.Close()
+ 		return nil, fmt.Errorf("ikev2: %w", err)
+ 	}
+@@ -273,7 +347,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
+ 	return &Server{
+ 		ike: srv, pump: pump, tun: tun,
+ 		pool: pool, pool6: pool6,
+-		gateway: gateway, gateway6: gateway6,
++		gateway: gateway, gateway6: gateway6, addressEvents: events,
+ 	}, nil
+ }
+ 
+@@ -321,6 +395,9 @@ func (s *Server) ListenAndServe() error {
+ 
+ // Close stops the data path and releases the TUN device and sockets.
+ func (s *Server) Close() error {
++	if s.addressEvents != nil {
++		s.addressEvents.stop()
++	}
+ 	s.pump.Close()
+ 	err := s.ike.Close()
+ 	s.tun.Close()
+diff --git a/internal/ikev2/ike/child_info.go b/internal/ikev2/ike/child_info.go
+index 5abd652..db0e480 100644
+--- a/internal/ikev2/ike/child_info.go
++++ b/internal/ikev2/ike/child_info.go
+@@ -96,6 +96,8 @@ func (s *Server) handleRekeyIKE(sa *IKESA, hdr payload.Header, inners []payload.
+ 	// Child SA data paths nor releases the assigned address.
+ 	sa.Children = make(map[uint32]*ChildSA)
+ 	sa.ClientIP = nil
++	sa.ClientIP6 = nil
++	sa.assigned = Assignment{}
+ 	sa.State = StateDeleting
+ 
+ 	// Response under the OLD SA: SA (accepted proposal carrying our new
+diff --git a/internal/ikev2/ike/configmode_test.go b/internal/ikev2/ike/configmode_test.go
+index 9cd510a..a7baf2d 100644
+--- a/internal/ikev2/ike/configmode_test.go
++++ b/internal/ikev2/ike/configmode_test.go
+@@ -87,7 +87,10 @@ func TestACFGRequestNamingOneFamilyIsAnsweredWithOnlyThatFamily(t *testing.T) {
+ 			}
+ 			body := payload.MarshalCP(payload.CPPayload{Type: payload.CFGRequest, Attrs: attrs})
+ 
+-			reply := srv.buildCPReply(&IKESA{}, &payload.RawPayload{Body: body})
++			reply, err := srv.buildCPReply(&IKESA{}, &payload.RawPayload{Body: body})
++			if err != nil {
++				t.Fatalf("buildCPReply failed for a well-formed CFG_REQUEST: %v", err)
++			}
+ 			if reply == nil {
+ 				t.Fatal("buildCPReply returned nothing for a well-formed CFG_REQUEST")
+ 			}
+diff --git a/internal/ikev2/ike/ike_auth.go b/internal/ikev2/ike/ike_auth.go
+index 1f92776..fb7f562 100644
+--- a/internal/ikev2/ike/ike_auth.go
++++ b/internal/ikev2/ike/ike_auth.go
+@@ -359,9 +359,19 @@ func (s *Server) finishIKEAuth(sa *IKESA, hdr payload.Header, inners []payload.R
+ 		addMobikeSupported(b)
+ 	}
+ 
+-	// CP address assignment.
++	// CP address assignment. An error from AssignAddr means the address could
++	// not be reserved (pool exhaustion or an AddressLifecycle.Assign failure).
++	// A config-mode client that gets no address cannot use the tunnel, so abort
++	// the exchange rather than hand out a useless Child SA. The same-id release
++	// retry is driven by the AssignAddr closure (ikev2/server.go), not here.
+ 	if cpPay != nil && s.cfg.AssignAddr != nil {
+-		if cpReply := s.buildCPReply(sa, cpPay); cpReply != nil {
++		cpReply, aerr := s.buildCPReply(sa, cpPay)
++		if aerr != nil {
++			s.log.Warnf("ikev2: aborting IKE_AUTH from %s: address assignment failed: %v", remote, aerr)
++			s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
++			return
++		}
++		if cpReply != nil {
+ 			b.Add(payload.TypeCP, false, payload.MarshalCP(*cpReply))
+ 		}
+ 	}
+@@ -550,16 +560,27 @@ func requestedFamilies(req payload.CPPayload) AddressRequest {
+ 	return want
+ }
+ 
+-// buildCPReply allocates an internal address and builds a CFG_REPLY.
+-func (s *Server) buildCPReply(sa *IKESA, cpPay *payload.RawPayload) *payload.CPPayload {
++// buildCPReply allocates an internal address and builds a CFG_REPLY. A non-nil
++// error means the address could not be reserved (AssignAddr failed): the caller
++// must abort the IKE_AUTH exchange rather than omit CFG_REPLY, because a
++// config-mode client given no address cannot use the tunnel. A nil reply with a
++// nil error means no address was requested or none is to be handed out and the
++// Child SA negotiation may continue.
++func (s *Server) buildCPReply(sa *IKESA, cpPay *payload.RawPayload) (*payload.CPPayload, error) {
+ 	req, err := payload.ParseCP(cpPay.Body)
+ 	if err != nil || req.Type != payload.CFGRequest {
+-		return nil
++		return nil, nil
+ 	}
+ 	a, err := s.cfg.AssignAddr(requestedFamilies(req))
+-	if err != nil || (a.IP4 == nil && a.IP6 == nil) {
++	if err != nil {
+ 		s.log.Warnf("ikev2: address assignment failed: %v", err)
+-		return nil
++		return nil, err
++	}
++	if a.IP4 == nil && a.IP6 == nil {
++		// AssignAddr declined to hand out an address (a zero Assignment with no
++		// error). That is not a failure, so omit the CP reply and let the Child
++		// SA proceed, as a site-to-site style peer expects.
++		return nil, nil
+ 	}
+ 	sa.ClientIP = a.IP4
+ 	sa.ClientIP6 = a.IP6
+@@ -584,7 +605,7 @@ func (s *Server) buildCPReply(sa *IKESA, cpPay *payload.RawPayload) *payload.CPP
+ 			reply.Attrs = append(reply.Attrs, payload.CFGAttr{Type: payload.CFGInternalIP6DNS, Value: v6})
+ 		}
+ 	}
+-	return reply
++	return reply, nil
+ }
+ 
+ // setupChildSA derives the Child SA keys and returns the ChildSA plus the
+diff --git a/internal/ikev2/ike/rekey_test.go b/internal/ikev2/ike/rekey_test.go
+index 35fb3d8..1ef0cf6 100644
+--- a/internal/ikev2/ike/rekey_test.go
++++ b/internal/ikev2/ike/rekey_test.go
+@@ -164,6 +164,50 @@ func TestClientRekeyIKE(t *testing.T) {
+ 	}
+ }
+ 
++// TestRekeyIKEDoesNotReleaseInheritedLease guards the ownership handover of
++// RFC 7296 2.18 rekey: the replacement IKE SA inherits the peer's assigned
++// IPv4 and IPv6, and the old SA's delete (which RekeyIKE sends itself) must
++// not free them. Deleting the new SA afterwards must free them exactly once.
++func TestRekeyIKEDoesNotReleaseInheritedLease(t *testing.T) {
++	released := make(chan Assignment, 8)
++	p500, p4500, srv := leaseServer(t, func(a Assignment) { released <- a })
++	defer srv.Close()
++
++	client, _ := leasedClient(t, p500, p4500)
++	defer client.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	if err := client.RekeyIKE(ctx); err != nil {
++		t.Fatalf("rekey IKE: %v", err)
++	}
++
++	// RekeyIKE has already sent D(IKE) for the old SA. The lease moved to the
++	// new SA before that delete, so nothing may have been released.
++	select {
++	case a := <-released:
++		t.Fatalf("IKE rekey released the inherited lease %+v; the new SA owns it", a)
++	case <-time.After(300 * time.Millisecond):
++	}
++
++	// The new SA really does own it: deleting the IKE SA now releases both
++	// families once.
++	deleteCurrentIKESA(t, client)
++	select {
++	case a := <-released:
++		if a.IP4 == nil || a.IP6 == nil {
++			t.Fatalf("release after rekey carried %+v, want both assigned families", a)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("deleting the rekeyed IKE SA never released the lease")
++	}
++	select {
++	case a := <-released:
++		t.Fatalf("lease released a second time: %+v", a)
++	case <-time.After(300 * time.Millisecond):
++	}
++}
++
+ // TestRekeyIKERequiresAttach confirms IKE rekey refuses to run before the
+ // control channel is attached.
+ func TestRekeyIKERequiresAttach(t *testing.T) {
+diff --git a/internal/ikev2/ike/server.go b/internal/ikev2/ike/server.go
+index ee41965..454c554 100644
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -100,8 +100,12 @@ type Config struct {
+ 	// AssignAddr, if set, is called during IKE_AUTH to allocate internal tunnel
+ 	// address(es) for a connecting client (CP config mode). It is told which
+ 	// families the initiator's CFG_REQUEST actually named and must allocate only
+-	// those; a zero Assignment means no address is assigned (the Child SA is
+-	// still created).
++	// those. Returning an error fails the IKE_AUTH exchange outright -- the
++	// client gets AUTHENTICATION_FAILED and no Child SA -- because a config-mode
++	// client given no address cannot use the tunnel; the caller that reserved
++	// then released the address drives the retryable release of the same id. A
++	// zero Assignment with a nil error is not a failure: it means no address is
++	// handed out and the Child SA is still created (a site-to-site style peer).
+ 	AssignAddr func(AddressRequest) (Assignment, error)
+ 	// ReleaseAddr, if set, reclaims the assignment when the SA is torn down.
+ 	ReleaseAddr func(Assignment)
+@@ -458,7 +462,10 @@ func (s *Server) storeSA(sa *IKESA) {
+ 
+ func (s *Server) deleteSA(sa *IKESA) {
+ 	s.mu.Lock()
+-	defer s.mu.Unlock()
++	if s.byRSPI[sa.ResponderSPI] != sa {
++		s.mu.Unlock()
++		return
++	}
+ 	delete(s.byRSPI, sa.ResponderSPI)
+ 	// Only drop the by-remote entry if it still points at this SA: an IKE SA
+ 	// rekey leaves the old and new SAs sharing one remote address, and the new
+@@ -467,6 +474,7 @@ func (s *Server) deleteSA(sa *IKESA) {
+ 	if sa.RemoteAddr != nil && s.byRemote[sa.RemoteAddr.String()] == sa {
+ 		delete(s.byRemote, sa.RemoteAddr.String())
+ 	}
++	s.mu.Unlock()
+ 	if s.cfg.ReleaseAddr != nil && (sa.ClientIP != nil || sa.ClientIP6 != nil) {
+ 		s.cfg.ReleaseAddr(sa.assigned)
+ 	}
+diff --git a/internal/ikev2/ike/vpn_integration_test.go b/internal/ikev2/ike/vpn_integration_test.go
+index 3ad40eb..5ab9bde 100644
+--- a/internal/ikev2/ike/vpn_integration_test.go
++++ b/internal/ikev2/ike/vpn_integration_test.go
+@@ -2,7 +2,9 @@ package ike
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"encoding/binary"
++	"errors"
+ 	"log/slog"
+ 	"net"
+ 	"sync"
+@@ -168,3 +170,322 @@ func buildIPv4(src, dst net.IP, payload []byte) []byte {
+ 	copy(pkt[20:], payload)
+ 	return pkt
+ }
++
++// leaseServer starts a dual-stack-assigning server that reports every
++// ReleaseAddr call on the returned channel, so a test can count exactly which
++// teardowns free the lease.
++func leaseServer(t *testing.T, release func(Assignment)) (p500, p4500 int, srv *Server) {
++	t.Helper()
++	p500 = freeUDPPort(t)
++	p4500 = freeUDPPort(t)
++	var err error
++	srv, err = NewServer(Config{
++		ListenIP: "127.0.0.1", Port500: p500, Port4500: p4500,
++		PSK:      []byte("lease-psk"),
++		LocalID:  FQDNIdentity("vpn.example"),
++		PublicIP: net.ParseIP("127.0.0.1"),
++		Logger:   vlog.Discard(),
++		AssignAddr: func(AddressRequest) (Assignment, error) {
++			return Assignment{
++				IP4:     net.IPv4(10, 9, 9, 9).To4(),
++				Netmask: net.IPv4(255, 255, 255, 0),
++				IP6:     net.ParseIP("fd00:9:9::2"),
++				Prefix6: 64,
++			}, nil
++		},
++		ReleaseAddr: release,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = srv.ListenAndServe() }()
++	time.Sleep(50 * time.Millisecond)
++	return p500, p4500, srv
++}
++
++// leasedClient connects and attaches a dual-stack client against the server on
++// p500/p4500, returning it ready for post-handshake INFORMATIONAL exchanges.
++func leasedClient(t *testing.T, p500, p4500 int) (*Client, *ClientResult) {
++	t.Helper()
++	client := NewClient(ClientConfig{
++		ServerHost: "127.0.0.1", ServerPort: p500, NATTPort: p4500,
++		PSK:     []byte("lease-psk"),
++		LocalID: FQDNIdentity("client.example"),
++		Logger:  vlog.Discard(),
++	})
++	res, err := client.Connect()
++	if err != nil {
++		t.Fatalf("connect: %v", err)
++	}
++	client.Attach()
++	go pumpInbox(client)
++	return client, res
++}
++
++// deleteCurrentIKESA sends the INFORMATIONAL D(IKE) that tears the client's
++// current IKE SA down on the server — the "peer removed the IKE SA" event the
++// lease lifecycle keys on.
++func deleteCurrentIKESA(t *testing.T, client *Client) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	client.exchMu.Lock()
++	defer client.exchMu.Unlock()
++	if err := client.deleteOldIKESA(ctx, client.sendMsgID); err != nil {
++		t.Fatalf("delete IKE SA: %v", err)
++	}
++}
++
++// TestRemoteIKESADeleteReleasesLeaseOnce fixes the release accounting: deleting
++// a Child SA must not free the peer's address (the IKE SA still owns it), and
++// deleting the IKE SA itself must free it exactly once, carrying both families
++// of a dual-stack assignment so the pool can reclaim the IPv6 half too.
++func TestRemoteIKESADeleteReleasesLeaseOnce(t *testing.T) {
++	released := make(chan Assignment, 8)
++	p500, p4500, srv := leaseServer(t, func(a Assignment) { released <- a })
++	defer srv.Close()
++
++	client, res := leasedClient(t, p500, p4500)
++	defer client.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++
++	// A Child SA delete (what a Child rekey sends for the retired SA) tears
++	// down the ESP SA only; the lease belongs to the IKE SA and stays held.
++	if err := client.DeleteChildSA(ctx, res.InboundSPI); err != nil {
++		t.Fatalf("delete child SA: %v", err)
++	}
++	select {
++	case a := <-released:
++		t.Fatalf("Child SA delete released the lease %+v", a)
++	case <-time.After(300 * time.Millisecond):
++	}
++
++	deleteCurrentIKESA(t, client)
++
++	select {
++	case a := <-released:
++		if a.IP4 == nil || a.IP6 == nil {
++			t.Fatalf("release carried %+v, want both assigned families", a)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("deleting the IKE SA never released the lease")
++	}
++	select {
++	case a := <-released:
++		t.Fatalf("lease released a second time: %+v", a)
++	case <-time.After(300 * time.Millisecond):
++	}
++}
++
++// TestAddressAssignmentFailureAbortsIKEAuth fixes that a refused address
++// registration fails the IKE_AUTH exchange outright: the client gets
++// AUTHENTICATION_FAILED, no Child SA exists, and the reserved address stays
++// under a retryable Release carrying the same assignment id until it is
++// acknowledged.
++//
++// The AssignAddr below mirrors the embedded wiring in ikev2/server.go: it
++// registers the address with the lease listener through a dispatcher that
++// issues one increasing id per assignment and, on a refused Assign, pushes the
++// same id through Release with retries until acknowledged (or the test ends).
++// That mirroring is deliberate: at this layer AssignAddr is exactly the seam
++// the host process plugs in, so the test fixes the whole contract — abort on
++// the error path, and the same id keeps flowing to Release while the address
++// stays out of circulation.
++func TestAddressAssignmentFailureAbortsIKEAuth(t *testing.T) {
++	// refusals is how many Release calls the fake listener rejects before it
++	// acknowledges; the retry interval is short to keep the test fast.
++	const refusals = 2
++
++	var (
++		mu        sync.Mutex
++		assignIDs []uint64
++		relIDs    []uint64
++	)
++	release := func(id uint64) (ack bool) {
++		mu.Lock()
++		relIDs = append(relIDs, id)
++		n := len(relIDs)
++		mu.Unlock()
++		return n > refusals
++	}
++
++	releaseAttempts := func() []uint64 {
++		mu.Lock()
++		defer mu.Unlock()
++		return append([]uint64(nil), relIDs...)
++	}
++	assignAttempts := func() []uint64 {
++		mu.Lock()
++		defer mu.Unlock()
++		return append([]uint64(nil), assignIDs...)
++	}
++
++	var nextID uint64
++	idOf := func() uint64 {
++		mu.Lock()
++		defer mu.Unlock()
++		nextID++
++		return nextID
++	}
++
++	freed := make(chan uint64, 1)
++	stopped := make(chan struct{})
++	stopNow := func() { close(stopped) }
++
++	retryRelease := func(id uint64) {
++		go func() {
++			for {
++				if release(id) {
++					select {
++					case freed <- id:
++					default:
++					}
++					return
++				}
++				select {
++				case <-stopped:
++					return
++				case <-time.After(10 * time.Millisecond):
++				}
++			}
++		}()
++	}
++
++	p500 := freeUDPPort(t)
++	p4500 := freeUDPPort(t)
++	ikeReleased := make(chan Assignment, 4)
++	srv, err := NewServer(Config{
++		ListenIP: "127.0.0.1", Port500: p500, Port4500: p4500,
++		PSK:      []byte("abort-psk"),
++		LocalID:  FQDNIdentity("vpn.example"),
++		PublicIP: net.ParseIP("127.0.0.1"),
++		Logger:   vlog.Discard(),
++		AssignAddr: func(AddressRequest) (Assignment, error) {
++			id := idOf()
++			mu.Lock()
++			assignIDs = append(assignIDs, id)
++			mu.Unlock()
++			// The listener refuses the registration: same as the embedded
++			// server.go closure, keep the pool entry reserved and drive the
++			// same id through the retryable release, then fail the assignment.
++			retryRelease(id)
++			return Assignment{}, errors.New("ikev2: address assignment notification: registry down")
++		},
++		ReleaseAddr: func(a Assignment) { ikeReleased <- a },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = srv.ListenAndServe() }()
++	defer srv.Close()
++	time.Sleep(50 * time.Millisecond)
++	defer stopNow()
++
++	client := NewClient(ClientConfig{
++		ServerHost: "127.0.0.1", ServerPort: p500, NATTPort: p4500,
++		PSK:     []byte("abort-psk"),
++		LocalID: FQDNIdentity("client.example"),
++		Logger:  vlog.Discard(),
++	})
++	defer client.Close()
++	if _, err := client.Connect(); !errors.Is(err, ErrAuthFailed) {
++		t.Fatalf("Connect() error = %v, want it to wrap ErrAuthFailed (the server must answer the failed assignment with AUTHENTICATION_FAILED)", err)
++	}
++
++	// No Child SA may exist on the server. Peers lists one entry per
++	// established Child SA, so the pre-fix behavior — skip the CFG_REPLY but
++	// still establish the SA and register the Child — shows up here as a
++	// peer with an empty address.
++	if peers := srv.Peers(); len(peers) != 0 {
++		t.Fatalf("server kept %d Child SA(s) after a refused assignment: %+v", len(peers), peers)
++	}
++	// And no IKE SA may have reached StateEstablished. Snapshot under the
++	// registry lock and read fields under each SA's own lock — the registry
++	// must not be held across sa.mu reads (see Peers).
++	srv.mu.RLock()
++	sas := make([]*IKESA, 0, len(srv.byRSPI))
++	for _, sa := range srv.byRSPI {
++		sas = append(sas, sa)
++	}
++	srv.mu.RUnlock()
++	for _, sa := range sas {
++		sa.mu.Lock()
++		state, children := sa.State, len(sa.Children)
++		sa.mu.Unlock()
++		if state == StateEstablished || children != 0 {
++			t.Fatalf("server kept a SA in state %v with %d Child SA(s) after a refused assignment",
++				state, children)
++		}
++	}
++
++	// The same id must flow through every Release attempt, until one is
++	// acknowledged and only then the address is freed.
++	select {
++	case got := <-freed:
++		ids := releaseAttempts()
++		if len(ids) < refusals+1 {
++			t.Fatalf("Release ran %d times, want at least %d (retry until acknowledged)", len(ids), refusals+1)
++		}
++		for _, id := range ids {
++			if id != got {
++				t.Fatalf("Release attempts carried ids %v, want the assigned id %d on every attempt", ids, got)
++			}
++		}
++		as := assignAttempts()
++		if len(as) != 1 || as[0] != got || got == 0 {
++			t.Fatalf("assignment ids %v, want exactly one non-zero id equal to the released id %d", as, got)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatalf("the release for the refused assignment never completed: attempts=%v", releaseAttempts())
++	}
++
++	// The ike layer must not release on its own — it never handed the address
++	// out (sa.assigned stayed empty), so the dispatcher above is the only
++	// release path.
++	select {
++	case a := <-ikeReleased:
++		t.Fatalf("ike layer released an assignment it never handed out: %+v", a)
++	case <-time.After(300 * time.Millisecond):
++	}
++}
++
++// TestDelayedReleaseCallbackDoesNotHoldSATableLock fixes that the release
++// callback runs after the global SA-table lock is dropped: a listener that
++// stalls in Release must not be able to block the lookups every inbound packet
++// performs.
++func TestDelayedReleaseCallbackDoesNotHoldSATableLock(t *testing.T) {
++	inRelease := make(chan struct{})
++	gate := make(chan struct{})
++	p500, p4500, srv := leaseServer(t, func(Assignment) {
++		close(inRelease)
++		<-gate // stall the callback until the test lets it finish
++	})
++	defer srv.Close()
++
++	client, _ := leasedClient(t, p500, p4500)
++	defer client.Close()
++	deleteCurrentIKESA(t, client)
++
++	select {
++	case <-inRelease:
++	case <-time.After(3 * time.Second):
++		t.Fatal("the release callback never ran")
++	}
++
++	// With the callback still stalled, ingress-style table lookups must
++	// succeed: deleteSA releases the table lock before invoking ReleaseAddr.
++	done := make(chan struct{}, 1)
++	go func() {
++		_ = srv.lookupByRSPI(0)
++		_ = srv.isClosing()
++		done <- struct{}{}
++	}()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		close(gate)
++		t.Fatal("a stalled release callback held the IKE SA table lock")
++	}
++	close(gate)
++}

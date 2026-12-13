@@ -1,0 +1,24 @@
+--- a/internal/ikev2/ike/server.go
++++ b/internal/ikev2/ike/server.go
+@@ -391,9 +391,11 @@
+ 			return
+ 		}
+ 		sa.dpdPacket = pkt
++		s.log.Printf("ikev2: checking idle peer %s", sa.RemoteAddr)
+ 	} else if now.Sub(sa.dpdSent) < 5*time.Second {
+ 		return
+ 	} else if sa.dpdAttempts >= 3 {
++		s.log.Warnf("ikev2: idle peer %s did not answer; closing SA", sa.RemoteAddr)
+ 		sa.State = StateClosed
+ 		if s.cfg.DataPath != nil {
+ 			for _, child := range sa.Children {
+--- a/internal/ikev2/ike/secured.go
++++ b/internal/ikev2/ike/secured.go
+@@ -139,6 +139,7 @@
+ 		return
+ 	}
+ 	sa.touch()
++	s.log.Printf("ikev2: idle peer %s answered liveness check", sa.RemoteAddr)
+ 	sa.dpdPacket = nil
+ 	sa.dpdAttempts = 0
+ 	sa.SendMsgID++

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -16,7 +17,10 @@ func TestStartProxiesPreservesHostKeysAcrossServers(t *testing.T) {
 			maxClientTunnels: 1, maxPendingOpens: 1, maxPendingServiceOpens: 1,
 		})
 	}
-	d, rules, _ := startProxies(cfg, nil, newSDStatus())
+	d, rules, _, _, err := startProxies(context.Background(), cfg, nil, newSDStatus(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		d.stop()
 		rules.Stop()

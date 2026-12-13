@@ -396,7 +396,10 @@ func TestStartProxiesWithTransportsDroppingDuringStartup(t *testing.T) {
 		}
 		return nil
 	}}
-	d, rules, _ := startProxies(cfg, nil, status)
+	d, rules, _, _, err := startProxies(context.Background(), cfg, nil, status, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(rules.Stop)
 	t.Cleanup(d.stop)
 	select {

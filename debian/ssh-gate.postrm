@@ -1,15 +1,10 @@
 #!/bin/sh
-# Disabling the unit and dropping its systemd state come from the debhelper
-# section that the token line below expands to.
 set -e
 
 #DEBHELPER#
 
-# /var/lib/ssh-gate is kept on purpose: it holds the key pair whose public half
-# is registered on the SSH server.
-if [ "$1" = purge ] && [ -d /var/lib/ssh-gate ]; then
-	echo "ssh-gate: /var/lib/ssh-gate kept; remove it with:"
-	echo "ssh-gate:   rm -rf /var/lib/ssh-gate"
+# Keep the service account and its UID while operator data may still exist.
+# Only dpkg removes conffiles. PKI, exports and runtime state are never ours.
+if [ "$1" = purge ]; then
+	echo "ssh-gate: retained operator data, credentials and service account."
 fi
-
-exit 0

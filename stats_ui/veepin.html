@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VPN peers | ssh-gate</title>
+  <link rel="stylesheet" href="/stats.css">
+  <script src="/stats.js" defer></script>
+</head>
+<body data-page="veepin">
+  <header class="topbar">
+    <a class="brand" href="/veepin">ssh-gate <span>VPN status</span></a>
+    <nav aria-label="Statistics pages">
+      <a aria-current="page" href="/veepin">VPN peers</a>
+      <a href="/ssh-gate">SSH connections</a>
+    </nav>
+  </header>
+  <main class="page">
+    <div class="page-heading">
+      <div>
+        <p class="eyebrow">VPN</p>
+        <h1>Connected peers</h1>
+        <p class="lede">Current IKEv2 clients and tunnel traffic.</p>
+      </div>
+      <span class="live-label">Current snapshot</span>
+    </div>
+
+    <section class="metrics" aria-label="VPN summary">
+      <article class="metric"><span>Connected peers</span><strong data-summary="vpn_peers">—</strong></article>
+      <article class="metric"><span>Received</span><strong data-summary="vpn_rx_bytes">—</strong></article>
+      <article class="metric"><span>Sent</span><strong data-summary="vpn_tx_bytes">—</strong></article>
+      <article class="metric"><span>SSH tunnel</span><strong data-summary="ssh_connected">—</strong></article>
+      <article class="metric"><span>Active SSH connections</span><strong data-summary="active_connections">—</strong></article>
+      <article class="metric"><span>Service uptime</span><strong data-summary="uptime_s">—</strong></article>
+    </section>
+
+    <section class="panel" aria-labelledby="peers-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="peers-title">Peer details</h2>
+          <p>Detailed identities and traffic are available to approved administrators.</p>
+        </div>
+      </div>
+      <p class="status" id="peer-status" role="status" aria-live="polite">Loading peer details…</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Client</th><th>Address</th><th>State</th><th>Last handshake</th><th>Last seen</th><th>Received</th><th>Sent</th></tr>
+          </thead>
+          <tbody id="peer-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <footer class="footer">ssh-gate · VPN-only statistics</footer>
+</body>
+</html>

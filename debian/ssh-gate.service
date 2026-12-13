@@ -1,16 +1,24 @@
 [Unit]
-Description=ssh-gate SSH server pools with SOCKS5 and HTTP proxy
+Description=ssh-gate proxy and VPN gateway
 Documentation=https://github.com/niakrisn/ssh-gate
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+AssertPathIsSymbolicLink=!/var/lib/ssh-gate
+AssertPathExists=!/var/lib/private/ssh-gate
 
 [Service]
 # The daemon reports READY=1 once its listeners are open and keeps the
 # Status: line of systemctl status current.
 Type=notify
 ExecStart=/usr/bin/ssh-gate --config /etc/ssh-gate/config.yaml
-DynamicUser=yes
+User=ssh-gate
+Group=ssh-gate
 StateDirectory=ssh-gate
+StateDirectoryMode=0700
+RuntimeDirectory=ssh-gate
+RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -43,12 +51,9 @@ UMask=0077
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=50000
 KillSignal=SIGTERM
-TimeoutStopSec=15
-# An empty ssh.servers list is not an error: proxy listeners remain available
-# for direct routes. Every startup error (a bad value, a busy
-# port, an unreadable key) exits with 78, which a restart cannot fix, so
-# the unit stays failed instead of restarting in a loop. Restart covers
-# crashes only.
+# Control closes last. Allow up to 60s for accepted PKI changes plus cleanup.
+TimeoutStopSec=120s
+# A configuration error requires an operator change.
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=3s

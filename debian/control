@@ -2,7 +2,7 @@ Source: ssh-gate
 Section: net
 Priority: optional
 Maintainer: Nikita Kozlov <niakrisn@gmail.com>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), git
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 Homepage: https://github.com/niakrisn/ssh-gate
@@ -18,9 +18,12 @@ Architecture: any
 # No ${shlibs:Depends}: the binary is linked with CGO_ENABLED=0 and has no
 # shared library dependencies. init-system-helpers is Essential, so the
 # deb-systemd-helper calls in the generated snippets need no dependency either.
-Depends: ${misc:Depends}, ca-certificates
-Description: SSH server pools with SOCKS5 and HTTP proxy
- ssh-gate exposes local SOCKS5 and HTTP proxies through configurable SSH
- server pools with per-server transport, health and connection limits.
- Per-destination direct routing rules bypass SSH, while tunnel DNS queries
- use the selected server's SSH transport.
+# passwd provides useradd and groupadd. Managed VPN uses nft and ip.
+Depends: ${misc:Depends}, ca-certificates, passwd, nftables, iproute2, systemd
+Description: SOCKS5, HTTP and IKEv2 gateway with SSH and direct routing
+ One daemon routes connections through SSH server pools or directly.
+ The initial configuration accepts SOCKS5 on IPv4 loopback and allows
+ only destinations on IPv4 loopback.
+ .
+ Local commands manage the device registry and certificates. An optional
+ systemd drop-in grants access to the TUN device for managed VPN.

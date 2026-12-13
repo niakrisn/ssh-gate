@@ -1,4 +1,6 @@
-README.md
 LICENSE
 THIRD-PARTY-NOTICES
-config.example.yaml
+deploy/v1/example.yaml
+deploy/v1/compose.yaml
+deploy/v1/INSTALL.md
+deploy/v1/ACCEPTANCE.md

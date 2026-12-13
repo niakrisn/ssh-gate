@@ -1,7 +1,7 @@
 // ssh-gate Web UI: polls /api/connections every 2.5 s, tabs,
 // search (300 ms debounce), server-side pagination.
 
-const PAGE_SIZE = 50;
+
 const POLL_MS = 2500;
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -48,17 +48,6 @@ function plural(n, one, few, many) {
   if (ten === 1 && hundred !== 11) return one;
   if (ten >= 2 && ten <= 4 && (hundred < 12 || hundred > 14)) return few;
   return many;
-}
-
-function apiParams() {
-  const p = new URLSearchParams({
-    tab: state.tab,
-    page: String(state.page),
-    page_size: String(PAGE_SIZE),
-  });
-  if (state.q) p.set('q', state.q);
-  if (state.proto) p.set('proto', state.proto);
-  return p;
 }
 
 async function fetchPage(params) {
@@ -165,7 +154,7 @@ function render(data) {
   $('table').style.display = hasRows ? '' : 'none';
   $('empty').hidden = hasRows;
 
-  const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+  const pages = connectionPages.count(data.total);
   $('page-info').textContent = 'стр. ' + state.page + ' из ' + pages + ' · всего ' + data.total;
   $('prev').disabled = state.page <= 1;
   $('next').disabled = state.page >= pages;
@@ -175,8 +164,8 @@ function render(data) {
 // it steps back to the last non-empty page.
 async function refresh() {
   try {
-    const data = await fetchPage(apiParams());
-    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    const data = await fetchPage(connectionPages.params(state));
+    const pages = connectionPages.count(data.total);
     if (state.page > pages) {
       state.page = pages;
       return refresh();
