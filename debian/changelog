@@ -1,3 +1,11 @@
+ssh-gate (1.0.1-1~deb13u1) trixie; urgency=medium
+
+  * Build with Go 1.27.5 and update golang.org/x/net to 0.65.0.
+  * Retry transient TCP accept errors and preserve upstream shutdown ordering.
+  * Check repeated DNS lease release and clarify the control socket error.
+
+ -- Nikita Kozlov <niakrisn@gmail.com>  Sun, 13 Dec 2026 12:57:00 +0300
+
 ssh-gate (1.0.0-1~deb13u1) trixie; urgency=medium
 
   * Release the unified proxy and managed IKEv2 service for Debian 13.

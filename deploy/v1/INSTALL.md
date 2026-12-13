@@ -1,4 +1,4 @@
-# ssh-gate 1.0.0 on Debian 13
+# ssh-gate 1.0.1 on Debian 13
 
 Use a separate, clean system. Installing over 0.8 is unsupported and the
 package refuses the upgrade. There is no migration of settings, state, keys
@@ -17,7 +17,7 @@ On a clean Debian 13 amd64 test host, run the following as root from the
 directory containing the package.
 
 ```sh
-deb=./ssh-gate_1.0.0-1~deb13u1_amd64.deb
+deb=./ssh-gate_1.0.1-1~deb13u1_amd64.deb
 dpkg-deb -f "$deb" Version
 sha256sum "$deb"
 apt install "$deb"

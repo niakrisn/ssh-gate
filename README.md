@@ -1,6 +1,6 @@
 # ssh-gate
 
-## 1.0.0
+## 1.0.1
 
 One daemon serves local SOCKS5 and HTTP proxies, transparent TCP, DNS and
 one optional managed IKEv2 VPN. Routes select Direct or an SSH server group.

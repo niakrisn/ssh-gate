@@ -13,7 +13,7 @@ and a host with `dpkg-deb` for inspection.
 ```sh
 make verify
 OUT=$(mktemp -d)
-OUTPUT_ROOT="$OUT" VERSION=1.0.0 REVISIONS=1~deb13u1 bash packaging/build-debs.sh
+OUTPUT_ROOT="$OUT" VERSION=1.0.1 REVISIONS=1~deb13u1 bash packaging/build-debs.sh
 bash scripts/v1/check-package.sh "$OUT"/dist/*.deb
 sha256sum "$OUT"/dist/*.deb
 dpkg-deb -x "$OUT"/dist/*.deb "$OUT/root"
