@@ -39,7 +39,7 @@ Use a fresh volume for 1.0. This example needs no VPN privileges.
 
 ### Build and test
 
-Use Go 1.27.0, Git, Bash, Node.js, Python 3 and OpenSSL. Initialize
+Use Go 1.27.5, Git, Bash, Node.js, Python 3 and OpenSSL. Initialize
 `third_party/veepin` at the pinned revision before building. `make build`
 prepares the patched workspace and builds `./cmd/ssh-gate` as
 `build/ssh-gate`. `make verify` covers the new daemon and regressions

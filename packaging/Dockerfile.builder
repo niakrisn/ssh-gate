@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=golang:1.27.0-bookworm
+ARG BASE_IMAGE=golang:1.27.5-bookworm
 FROM ${BASE_IMAGE}
 
 # dpkg-buildpackage lives in dpkg-dev, dh in debhelper, and dpkg expects

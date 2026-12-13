@@ -30,7 +30,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PLATFORM="${PLATFORM:-linux/amd64}"
-BASE_IMAGE="${BASE_IMAGE:-golang:1.27.0-bookworm}"
+BASE_IMAGE="${BASE_IMAGE:-golang:1.27.5-bookworm}"
 changelog_version=$(sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' debian/changelog)
 VERSION="${VERSION:-${changelog_version%-*}}"
 [ -n "$VERSION" ] || { echo "cannot determine package version from debian/changelog" >&2; exit 1; }

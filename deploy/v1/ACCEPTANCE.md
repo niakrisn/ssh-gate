@@ -6,7 +6,7 @@ profiles, database files or raw IPsec logs in the record or the package.
 
 ## Identify the build
 
-From the source root with Go 1.27.0, the pinned veepin sources and the
+From the source root with Go 1.27.5, the pinned veepin sources and the
 build prerequisites, run the following checks. Use Docker for packaging
 and a host with `dpkg-deb` for inspection.
 

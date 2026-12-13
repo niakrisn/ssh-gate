@@ -26,7 +26,7 @@ jobs:
         with:
           submodules: recursive
 
-      # setup-go takes the version from go.mod: the `go 1.27.0` directive is
+      # setup-go takes the version from go.mod: the `go 1.27.5` directive is
       # the build's minimum, there is no separate toolchain pin.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -68,7 +68,7 @@ jobs:
           docker run --rm --add-host hosts-conflict.example:127.0.0.9 \
             -e GOTOOLCHAIN=local -e TMPDIR=/tmp -e SSH_GATE_TEST_HOSTS_FIXTURE=1 \
             -e GOWORK="$PWD/build/veepin.work" \
-            -v "$PWD:$PWD:ro" -w "$PWD" golang:1.27.0-bookworm \
+            -v "$PWD:$PWD:ro" -w "$PWD" golang:1.27.5-bookworm \
             go test -race -count=1 -run '^TestDNSTCPIgnoresHosts$' .
 
       - name: staticcheck
